@@ -1,0 +1,362 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io/fs"
+	"net"
+	"net/http"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/auth"
+	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/capture"
+	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/config"
+	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/discovery"
+	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/input"
+	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/protocol"
+	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/ui"
+)
+
+const AppVersion = "1.0.0"
+
+type Server struct {
+	cfgPath   string
+	cfg       *config.Config
+	authMgr   *auth.Manager
+	discovery *discovery.Service
+	capturer  capture.Capturer
+	inputCtrl input.Controller
+	upgrader  websocket.Upgrader
+	mu        sync.Mutex
+}
+
+func New(cfgPath string, cfg *config.Config, authMgr *auth.Manager, disc *discovery.Service, cap capture.Capturer, inp input.Controller) *Server {
+	return &Server{
+		cfgPath:   cfgPath,
+		cfg:       cfg,
+		authMgr:   authMgr,
+		discovery: disc,
+		capturer:  cap,
+		inputCtrl: inp,
+		upgrader: websocket.Upgrader{
+			CheckOrigin: func(r *http.Request) bool { return true },
+		},
+	}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Public LAN info & remote desktop websocket
+	mux.HandleFunc("/api/ping", s.handlePing)
+	mux.HandleFunc("/ws/remote", s.handleRemoteWS)
+
+	// Loopback-only local management API
+	mux.HandleFunc("/api/local/status", s.loopbackOnly(s.handleLocalStatus))
+	mux.HandleFunc("/api/local/peers", s.loopbackOnly(s.handleLocalPeers))
+	mux.HandleFunc("/api/local/temp/refresh", s.loopbackOnly(s.handleRefreshTemp))
+	mux.HandleFunc("/api/local/temp/policy", s.loopbackOnly(s.handleTempPolicy))
+	mux.HandleFunc("/api/local/permanent", s.loopbackOnly(s.handleSetPermanent))
+	mux.HandleFunc("/api/local/permanent/toggle", s.loopbackOnly(s.handleTogglePermanent))
+
+	// Embedded UI served on loopback
+	sub, _ := fs.Sub(ui.Files, "static")
+	fileServer := http.FileServer(http.FS(sub))
+	mux.Handle("/", s.loopbackOnly(fileServer.ServeHTTP))
+
+	return mux
+}
+
+func (s *Server) loopbackOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if ip == nil || !ip.IsLoopback() {
+			http.Error(w, "forbidden: local interface only", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device_id":   s.authMgr.DeviceID(),
+		"device_name": s.cfg.DeviceName,
+		"platform":    runtime.GOOS,
+		"version":     AppVersion,
+	})
+}
+
+func (s *Server) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device_id":          s.authMgr.DeviceID(),
+		"device_name":        s.cfg.DeviceName,
+		"service_port":       s.cfg.ServicePort,
+		"temp_code":          s.authMgr.TempCode(),
+		"temp_enabled":       s.authMgr.TempEnabled(),
+		"auto_rotate_temp":   s.authMgr.AutoRotateTemp(),
+		"has_permanent_code": s.authMgr.HasPermanentCode(),
+		"permanent_enabled":  s.authMgr.PermanentEnabled(),
+		"local_ips":          discovery.LocalIPv4s(),
+		"version":            AppVersion,
+	})
+}
+
+func (s *Server) handleLocalPeers(w http.ResponseWriter, r *http.Request) {
+	if s.discovery == nil {
+		writeJSON(w, http.StatusOK, []discovery.Peer{})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.discovery.Peers())
+}
+
+func (s *Server) handleRefreshTemp(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	code, err := s.authMgr.RefreshTempCode()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"temp_code": code})
+}
+
+func (s *Server) handleTempPolicy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		TempEnabled    bool `json:"temp_enabled"`
+		AutoRotateTemp bool `json:"auto_rotate_temp"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	s.authMgr.SetTempPolicy(req.TempEnabled, req.AutoRotateTemp)
+	s.persistConfig()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleSetPermanent(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Code    string `json:"code"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if _, err := s.authMgr.SetPermanentCode(req.Code, req.Enabled); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.persistConfig()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleTogglePermanent(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if err := s.authMgr.SetPermanentEnabled(req.Enabled); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.persistConfig()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) persistConfig() {
+	if s.cfgPath == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg.TempEnabled = s.authMgr.TempEnabled()
+	s.cfg.AutoRotateTemp = s.authMgr.AutoRotateTemp()
+	s.cfg.PermanentHash = s.authMgr.PermanentHashHex()
+	s.cfg.PermanentEnabled = s.authMgr.PermanentEnabled()
+	_ = config.Save(s.cfgPath, s.cfg)
+}
+
+func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	remoteIP, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		remoteIP = r.RemoteAddr
+	}
+
+	nonce, err := auth.GenerateNonce()
+	if err != nil {
+		return
+	}
+
+	sw, sh := s.capturer.Size()
+	if err := conn.WriteJSON(protocol.Message{
+		Type:       "challenge",
+		Nonce:      nonce,
+		DeviceID:   s.authMgr.DeviceID(),
+		DeviceName: s.cfg.DeviceName,
+		Width:      sw,
+		Height:     sh,
+	}); err != nil {
+		return
+	}
+
+	// Authenticate within 10s
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var authReq protocol.Message
+	if err := conn.ReadJSON(&authReq); err != nil || authReq.Type != "auth" {
+		_ = conn.WriteJSON(protocol.Message{Type: "auth_error", Error: "invalid auth message"})
+		return
+	}
+	mode, err := s.authMgr.VerifyChallenge(remoteIP, authReq.DeviceID, nonce, authReq.Response)
+	if err != nil {
+		_ = conn.WriteJSON(protocol.Message{Type: "auth_error", Error: err.Error()})
+		return
+	}
+	defer s.authMgr.OnSessionClosed(mode)
+
+	_ = conn.SetReadDeadline(time.Time{})
+	if err := conn.WriteJSON(protocol.Message{
+		Type:       "auth_ok",
+		DeviceID:   s.authMgr.DeviceID(),
+		DeviceName: s.cfg.DeviceName,
+		Mode:       string(mode),
+		Width:      sw,
+		Height:     sh,
+	}); err != nil {
+		return
+	}
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	var writeMu sync.Mutex
+	var settingsMu sync.RWMutex
+	fps := 20
+	quality := 70
+	scale := 0.8
+
+	// Screen streaming goroutine
+	go func() {
+		var lastFrame []byte
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+
+			settingsMu.RLock()
+			curFPS, curQuality, curScale := fps, quality, scale
+			settingsMu.RUnlock()
+
+			start := time.Now()
+			img, capErr := s.capturer.Capture()
+			if capErr == nil && img != nil {
+				fw, fh, jpg, encErr := capture.EncodeJPEG(img, curScale, curQuality)
+				if encErr == nil && !bytes.Equal(jpg, lastFrame) {
+					lastFrame = jpg
+					frame := protocol.EncodeJPEGFrame(fw, fh, jpg)
+					writeMu.Lock()
+					_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+					writeErr := conn.WriteMessage(websocket.BinaryMessage, frame)
+					writeMu.Unlock()
+					if writeErr != nil {
+						cancel()
+						return
+					}
+				}
+			}
+
+			interval := time.Second / time.Duration(curFPS)
+			if elapsed := time.Since(start); elapsed < interval {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(interval - elapsed):
+				}
+			}
+		}
+	}()
+
+	// Control input loop
+	for {
+		var msg protocol.Message
+		if err := conn.ReadJSON(&msg); err != nil {
+			cancel()
+			return
+		}
+		switch msg.Type {
+		case "ping":
+			writeMu.Lock()
+			_ = conn.WriteJSON(protocol.Message{Type: "pong", Timestamp: msg.Timestamp})
+			writeMu.Unlock()
+		case "mouse_move":
+			_ = s.inputCtrl.MoveMouse(msg.X, msg.Y)
+		case "mouse_down":
+			_ = s.inputCtrl.MouseButton(msg.Button, true, msg.X, msg.Y)
+		case "mouse_up":
+			_ = s.inputCtrl.MouseButton(msg.Button, false, msg.X, msg.Y)
+		case "mouse_wheel":
+			_ = s.inputCtrl.MouseWheel(msg.DX, msg.DY)
+		case "key_down":
+			_ = s.inputCtrl.KeyEvent(msg.Key, msg.Code, true)
+		case "key_up":
+			_ = s.inputCtrl.KeyEvent(msg.Key, msg.Code, false)
+		case "text":
+			_ = s.inputCtrl.TypeText(msg.Text)
+		case "shortcut":
+			_ = s.inputCtrl.Shortcut(msg.Keys)
+		case "settings":
+			settingsMu.Lock()
+			if msg.FPS >= 5 && msg.FPS <= 30 {
+				fps = msg.FPS
+			}
+			if msg.Quality >= 20 && msg.Quality <= 95 {
+				quality = msg.Quality
+			}
+			if msg.Scale >= 0.3 && msg.Scale <= 1.0 {
+				scale = msg.Scale
+			}
+			settingsMu.Unlock()
+		}
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

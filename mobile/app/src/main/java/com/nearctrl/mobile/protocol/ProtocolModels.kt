@@ -1,0 +1,33 @@
+package com.nearctrl.mobile.protocol
+
+data class LanPeer(
+    val id: String,
+    val name: String,
+    val ip: String,
+    val port: Int,
+    val platform: String,
+    val lastSeenMs: Long
+)
+
+enum class QualityPreset(
+    val label: String,
+    val fps: Int,
+    val quality: Int,
+    val scale: Double
+) {
+    SMOOTH("流畅", 15, 50, 0.6),
+    BALANCED("均衡", 20, 70, 0.8),
+    HIGH("高清", 25, 88, 1.0)
+}
+
+sealed interface ConnectionState {
+    data object Idle : ConnectionState
+    data class Connecting(val target: String) : ConnectionState
+    data class Connected(
+        val deviceId: String,
+        val deviceName: String,
+        val authMode: String,
+        val latencyMs: Long? = null
+    ) : ConnectionState
+    data class Error(val message: String) : ConnectionState
+}

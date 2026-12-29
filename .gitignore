@@ -1,0 +1,16 @@
+# Go
+desktop/NearCtrl*
+desktop/nearctrl*
+*.exe
+
+# Android / Gradle
+mobile/.gradle/
+mobile/build/
+mobile/app/build/
+mobile/local.properties
+*.iml
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
