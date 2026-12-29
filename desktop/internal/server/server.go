@@ -26,7 +26,7 @@ import (
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/updater"
 )
 
-const AppVersion = "1.3.2"
+const AppVersion = "1.3.3"
 
 type Server struct {
 	cfgPath    string
@@ -412,6 +412,7 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 	// Screen streaming goroutine
 	go func() {
 		var lastFrame []byte
+		lastSentAt := time.Time{}
 		for {
 			select {
 			case <-ctx.Done():
@@ -427,15 +428,18 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 			img, capErr := s.capturer.Capture()
 			if capErr == nil && img != nil {
 				fw, fh, jpg, encErr := capture.EncodeJPEG(img, curScale, curQuality)
-				if encErr == nil && (forceFrame.Swap(false) || !bytes.Equal(jpg, lastFrame)) {
+				periodicRefresh := time.Since(lastSentAt) >= 2*time.Second
+				if encErr == nil && (forceFrame.Swap(false) || periodicRefresh || !bytes.Equal(jpg, lastFrame)) {
 					lastFrame = jpg
+					lastSentAt = time.Now()
 					frame := protocol.EncodeJPEGFrame(fw, fh, jpg)
 					writeMu.Lock()
-					_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+					_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 					writeErr := conn.WriteMessage(websocket.BinaryMessage, frame)
 					writeMu.Unlock()
 					if writeErr != nil {
 						cancel()
+						_ = conn.Close()
 						return
 					}
 				}

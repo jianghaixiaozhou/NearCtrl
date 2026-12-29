@@ -424,7 +424,7 @@
       <div class="brand">
         <span class="status-dot"></span>
         <span>NearCtrl</span>
-        <span id="versionText" style="font-size:13px;font-weight:400;color:var(--muted);">v1.3.2</span>
+        <span id="versionText" style="font-size:13px;font-weight:400;color:var(--muted);">v1.3.3</span>
       </div>
       <div class="header-right">
         <div class="host-meta" id="hostMeta">托盘常驻就绪</div>
@@ -551,6 +551,8 @@
       pingTimer: null,
       updateInfo: null,
       noticeTimer: null,
+      frameSeq: 0,
+      renderedSeq: 0,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -970,19 +972,40 @@
         if (view.byteLength < 5 || view.getUint8(0) !== 1) return;
         const w = view.getUint16(1, false);
         const h = view.getUint16(3, false);
+        const seq = ++state.frameSeq;
         const blob = new Blob([ev.data.slice(5)], { type: 'image/jpeg' });
-        const url = URL.createObjectURL(blob);
-        const img = new Image();
-        img.onload = () => {
-          if (canvas.width !== w || canvas.height !== h) {
-            canvas.width = w;
-            canvas.height = h;
-            fitRemoteCanvas();
-          }
-          ctx.drawImage(img, 0, 0, w, h);
-          URL.revokeObjectURL(url);
-        };
-        img.src = url;
+        if (typeof createImageBitmap === 'function') {
+          createImageBitmap(blob).then(bmp => {
+            if (seq < state.renderedSeq) {
+              bmp.close();
+              return;
+            }
+            state.renderedSeq = seq;
+            if (canvas.width !== w || canvas.height !== h) {
+              canvas.width = w;
+              canvas.height = h;
+              fitRemoteCanvas();
+            }
+            ctx.drawImage(bmp, 0, 0, w, h);
+            bmp.close();
+          }).catch(() => {});
+        } else {
+          const url = URL.createObjectURL(blob);
+          const img = new Image();
+          img.onload = () => {
+            if (seq >= state.renderedSeq) {
+              state.renderedSeq = seq;
+              if (canvas.width !== w || canvas.height !== h) {
+                canvas.width = w;
+                canvas.height = h;
+                fitRemoteCanvas();
+              }
+              ctx.drawImage(img, 0, 0, w, h);
+            }
+            URL.revokeObjectURL(url);
+          };
+          img.src = url;
+        }
       };
 
       ws.onerror = () => {

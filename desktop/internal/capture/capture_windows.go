@@ -3,11 +3,15 @@
 package capture
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"sync"
 	"syscall"
 	"unsafe"
+
+	"github.com/kirides/go-d3d/d3d11"
+	"github.com/kirides/go-d3d/outputduplication"
 )
 
 var (
@@ -38,20 +42,19 @@ var (
 )
 
 const (
-	smCXScreen        = 0
-	smCYScreen        = 1
-	smXVirtualScreen  = 76
-	smYVirtualScreen  = 77
-	smCXVirtualScreen = 78
-	smCYVirtualScreen = 79
-	desktopVertRes    = 117
-	desktopHorzRes    = 118
-	srcCopy           = 0x00CC0020
-	captureBlt        = 0x40000000
-	biRGB             = 0
-	dibRGBColors      = 0
-	cursorShowing     = 0x00000001
-	diNormal          = 0x0003
+	smCXScreen         = 0
+	smCYScreen         = 1
+	smXVirtualScreen   = 76
+	smYVirtualScreen   = 77
+	smCXVirtualScreen  = 78
+	smCYVirtualScreen  = 79
+	desktopVertRes     = 117
+	desktopHorzRes     = 118
+	srcCopy            = 0x00CC0020
+	biRGB              = 0
+	dibRGBColors       = 0
+	cursorShowing      = 0x00000001
+	diNormal           = 0x0003
 	monitorInfoPrimary = 0x00000001
 
 	// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
@@ -131,14 +134,47 @@ type bitmapInfoHeader struct {
 	BiClrImportant  uint32
 }
 
+type dxgiState struct {
+	outputIdx int
+	device    *d3d11.ID3D11Device
+	deviceCtx *d3d11.ID3D11DeviceContext
+	dup       *outputduplication.OutputDuplicator
+	buf       *image.RGBA
+	hasFrame  bool
+}
+
+func (d *dxgiState) release() {
+	if d.dup != nil {
+		d.dup.Release()
+		d.dup = nil
+	}
+	if d.deviceCtx != nil {
+		d.deviceCtx.Release()
+		d.deviceCtx = nil
+	}
+	if d.device != nil {
+		d.device.Release()
+		d.device = nil
+	}
+	d.buf = nil
+	d.hasFrame = false
+	d.outputIdx = -1
+}
+
 type windowsCapturer struct {
 	mu            sync.RWMutex
 	activeMonitor int // 0+ = specific monitor, -1 = full virtual desktop
+
+	dxgiMu sync.Mutex
+	dxgi   dxgiState
 }
 
 func New() Capturer {
 	enableDPIAwareness()
-	return &windowsCapturer{activeMonitor: 0}
+	return &windowsCapturer{
+		activeMonitor: 0,
+		dxgi:          dxgiState{outputIdx: -1},
+	}
 }
 
 func (c *windowsCapturer) Monitors() []MonitorInfo {
@@ -178,7 +214,6 @@ func (c *windowsCapturer) Monitors() []MonitorInfo {
 		}}
 	}
 
-	// Put primary monitor first at index 0
 	for i := range list {
 		if list[i].Primary && i != 0 {
 			list[0], list[i] = list[i], list[0]
@@ -205,9 +240,12 @@ func (c *windowsCapturer) ActiveMonitor() int {
 func (c *windowsCapturer) SelectMonitor(index int) MonitorInfo {
 	mons := c.Monitors()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if index == -1 {
 		c.activeMonitor = -1
+		c.mu.Unlock()
+		c.dxgiMu.Lock()
+		c.dxgi.release()
+		c.dxgiMu.Unlock()
 		vx, vy, vw, vh := virtualDesktopBounds()
 		return MonitorInfo{Index: -1, Name: "全部显示器", X: vx, Y: vy, Width: vw, Height: vh}
 	}
@@ -215,6 +253,13 @@ func (c *windowsCapturer) SelectMonitor(index int) MonitorInfo {
 		index = 0
 	}
 	c.activeMonitor = index
+	c.mu.Unlock()
+
+	c.dxgiMu.Lock()
+	if c.dxgi.outputIdx != index {
+		c.dxgi.release()
+	}
+	c.dxgiMu.Unlock()
 	return mons[index]
 }
 
@@ -298,7 +343,82 @@ func drawCursorOverlay(hdcMem uintptr, originX, originY int) {
 	)
 }
 
+func cloneRGBA(src *image.RGBA) *image.RGBA {
+	dst := image.NewRGBA(src.Rect)
+	copy(dst.Pix, src.Pix)
+	return dst
+}
+
+// captureDXGI uses Windows DXGI Desktop Duplication (D3D11) to capture the
+// true DWM-composited desktop including hardware-accelerated/MPO windows and cursor.
+func (c *windowsCapturer) captureDXGI(outputIdx int) (*image.RGBA, error) {
+	c.dxgiMu.Lock()
+	defer c.dxgiMu.Unlock()
+
+	if c.dxgi.dup == nil || c.dxgi.outputIdx != outputIdx {
+		c.dxgi.release()
+		dev, ctx, err := d3d11.NewD3D11Device()
+		if err != nil {
+			return nil, err
+		}
+		dup, err := outputduplication.NewIDXGIOutputDuplication(dev, ctx, uint(outputIdx))
+		if err != nil {
+			ctx.Release()
+			dev.Release()
+			return nil, err
+		}
+		dup.DrawPointer = true
+		dup.UpdatePointerInfo = true
+
+		bounds, err := dup.GetBounds()
+		if err != nil || bounds.Dx() <= 0 || bounds.Dy() <= 0 {
+			dup.Release()
+			ctx.Release()
+			dev.Release()
+			return nil, fmt.Errorf("dxgi invalid bounds: %v", err)
+		}
+
+		c.dxgi = dxgiState{
+			outputIdx: outputIdx,
+			device:    dev,
+			deviceCtx: ctx,
+			dup:       dup,
+			buf:       image.NewRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy())),
+			hasFrame:  false,
+		}
+	}
+
+	err := c.dxgi.dup.GetImage(c.dxgi.buf, 40)
+	if err == nil {
+		c.dxgi.hasFrame = true
+		return cloneRGBA(c.dxgi.buf), nil
+	}
+	if errors.Is(err, outputduplication.ErrNoImageYet) {
+		if c.dxgi.hasFrame {
+			return cloneRGBA(c.dxgi.buf), nil
+		}
+		return nil, err
+	}
+
+	// Access lost (UAC, display change, lock screen) -> reset DXGI and fall back to GDI for this frame
+	c.dxgi.release()
+	return nil, err
+}
+
 func (c *windowsCapturer) Capture() (*image.RGBA, error) {
+	c.mu.RLock()
+	idx := c.activeMonitor
+	c.mu.RUnlock()
+
+	if idx >= 0 {
+		if img, err := c.captureDXGI(idx); err == nil && img != nil {
+			return img, nil
+		}
+	}
+	return c.captureGDI()
+}
+
+func (c *windowsCapturer) captureGDI() (*image.RGBA, error) {
 	ox, oy, w, h := c.ActiveBounds()
 	if w <= 0 || h <= 0 {
 		return nil, fmt.Errorf("invalid screen size %dx%d", w, h)
@@ -325,27 +445,21 @@ func (c *windowsCapturer) Capture() (*image.RGBA, error) {
 	oldObj, _, _ := procSelectObject.Call(hdcMem, hBitmap)
 	defer procSelectObject.Call(hdcMem, oldObj)
 
+	// Pure SRCCOPY reads the live DWM desktop surface without triggering legacy CAPTUREBLT stalls
 	ok, _, _ := procBitBlt.Call(
 		hdcMem, 0, 0, uintptr(w), uintptr(h),
-		hdcScreen, uintptr(int32(ox)), uintptr(int32(oy)), srcCopy|captureBlt,
+		hdcScreen, uintptr(int32(ox)), uintptr(int32(oy)), srcCopy,
 	)
-	if ok == 0 {
-		ok, _, _ = procBitBlt.Call(
-			hdcMem, 0, 0, uintptr(w), uintptr(h),
-			hdcScreen, uintptr(int32(ox)), uintptr(int32(oy)), srcCopy,
-		)
-	}
 	if ok == 0 {
 		return nil, fmt.Errorf("BitBlt failed")
 	}
 
-	// Render the real Windows mouse cursor onto the captured frame
 	drawCursorOverlay(hdcMem, ox, oy)
 
 	hdr := bitmapInfoHeader{
 		BiSize:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
 		BiWidth:       int32(w),
-		BiHeight:      -int32(h), // top-down DIB
+		BiHeight:      -int32(h),
 		BiPlanes:      1,
 		BiBitCount:    32,
 		BiCompression: biRGB,
@@ -365,7 +479,6 @@ func (c *windowsCapturer) Capture() (*image.RGBA, error) {
 		return nil, fmt.Errorf("GetDIBits failed")
 	}
 
-	// Convert BGRA to RGBA in-place
 	pix := img.Pix
 	for i := 0; i < len(pix); i += 4 {
 		pix[i], pix[i+2] = pix[i+2], pix[i]
