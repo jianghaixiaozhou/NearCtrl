@@ -2,7 +2,9 @@ package video
 
 import (
 	"errors"
+	"fmt"
 	"image"
+	"math"
 	"sync"
 	"time"
 
@@ -28,7 +30,8 @@ func H264Available() bool {
 }
 
 // H264Encoder wraps kolo-video's OS-native H.264 encoder with automatic even-size
-// scaling, live bitrate adjustment, and seamless reconfiguration on resolution changes.
+// scaling, Level 5.1 macroblock clamping, live bitrate adjustment, and seamless
+// reconfiguration on resolution changes.
 type H264Encoder struct {
 	mu       sync.Mutex
 	enc      *h264.Encoder
@@ -70,16 +73,11 @@ func (e *H264Encoder) SetBitrate(bps int) {
 	}
 }
 
-// EncodeRGBA scales img to even dimensions if scale < 1, converts to I420, and encodes H.264 Annex-B packets.
-func (e *H264Encoder) EncodeRGBA(img *image.RGBA, scale float64, fps int, bitrateBps int, ts, dur time.Duration, forceKeyframe bool) ([]EncodedPacket, int, int, error) {
-	if img == nil {
-		return nil, 0, 0, nil
-	}
-	src := img
-	sb := img.Bounds()
-	tw := int(float64(sb.Dx()) * scale)
-	th := int(float64(sb.Dy()) * scale)
-	// H.264 requires even dimensions within [64, 3840]
+// clampH264Dimensions enforces even dimensions and H.264 Level 5.1 macroblock limits
+// (<= 36864 MBs/frame and <= 950000 MBs/sec) so Media Foundation / VideoToolbox never rejects config.
+func clampH264Dimensions(sw, sh int, scale float64, fps int) (int, int) {
+	tw := int(float64(sw) * scale)
+	th := int(float64(sh) * scale)
 	if tw < 64 {
 		tw = 64
 	}
@@ -87,21 +85,42 @@ func (e *H264Encoder) EncodeRGBA(img *image.RGBA, scale float64, fps int, bitrat
 		th = 64
 	}
 	if tw > 3840 {
+		th = th * 3840 / tw
 		tw = 3840
 	}
 	if th > 2160 {
+		tw = tw * 2160 / th
 		th = 2160
+	}
+	if fps < 10 {
+		fps = 10
+	}
+	mbs := ((tw + 15) / 16) * ((th + 15) / 16)
+	maxMBsForFPS := 920000 / fps
+	if maxMBsForFPS > 34000 {
+		maxMBsForFPS = 34000
+	}
+	if mbs > maxMBsForFPS && maxMBsForFPS > 0 {
+		ratio := math.Sqrt(float64(maxMBsForFPS) / float64(mbs))
+		tw = int(float64(tw) * ratio)
+		th = int(float64(th) * ratio)
 	}
 	tw &^= 1
 	th &^= 1
-
-	if tw != sb.Dx() || th != sb.Dy() {
-		src = scaleRGBA(img, tw, th)
+	if tw < 64 {
+		tw = 64
 	}
+	if th < 64 {
+		th = 64
+	}
+	return tw, th
+}
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
+// EncodeRGBA scales img to even dimensions if needed, converts to I420, and encodes H.264 Annex-B packets.
+func (e *H264Encoder) EncodeRGBA(img *image.RGBA, scale float64, fps int, bitrateBps int, ts, dur time.Duration, forceKeyframe bool) ([]EncodedPacket, int, int, error) {
+	if img == nil {
+		return nil, 0, 0, nil
+	}
 	if fps < 10 {
 		fps = 10
 	}
@@ -111,6 +130,16 @@ func (e *H264Encoder) EncodeRGBA(img *image.RGBA, scale float64, fps int, bitrat
 	if bitrateBps < 300_000 {
 		bitrateBps = 300_000
 	}
+
+	sb := img.Bounds()
+	tw, th := clampH264Dimensions(sb.Dx(), sb.Dy(), scale, fps)
+	src := img
+	if tw != sb.Dx() || th != sb.Dy() {
+		src = scaleRGBA(img, tw, th)
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
 
 	needReinit := e.enc == nil || e.width != tw || e.height != th
 	if needReinit {
@@ -127,7 +156,7 @@ func (e *H264Encoder) EncodeRGBA(img *image.RGBA, scale float64, fps int, bitrat
 			Profile:          h264.ConstrainedBaseline,
 		})
 		if err != nil {
-			return nil, 0, 0, ErrH264Unavailable
+			return nil, 0, 0, fmt.Errorf("%w: %v", ErrH264Unavailable, err)
 		}
 		e.enc = enc
 		e.width = tw

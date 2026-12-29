@@ -4,6 +4,7 @@ import (
 	"errors"
 	"context"
 	"encoding/json"
+	"image"
 	"io/fs"
 	"net"
 	"net/http"
@@ -29,7 +30,7 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
-const AppVersion = "2.0.0"
+const AppVersion = "2.0.1"
 
 type Server struct {
 	cfgPath    string
@@ -454,6 +455,8 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 		streamStart := time.Now()
 		lastInfoAt := time.Time{}
 		lastInfoMode := ""
+		var lastImg *image.RGBA
+		h264ErrCount := 0
 
 		for {
 			select {
@@ -491,6 +494,14 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 
 			img, capErr := s.capturer.Capture()
 			if capErr == nil && img != nil {
+				lastImg = img
+			} else if errors.Is(capErr, capture.ErrNoChange) && lastImg != nil && (needFull || forceKeyframe.Load()) {
+				// Static screen right after WebRTC connect, Surface attach, or PLI: reuse cached frame for instant keyframe
+				img = lastImg
+				capErr = nil
+			}
+
+			if capErr == nil && img != nil {
 				encStart := time.Now()
 				if useWebRTC || useH264WS {
 					ts := time.Since(streamStart)
@@ -499,12 +510,24 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 					lastEncodeMs.Store(int32(time.Since(encStart).Milliseconds()))
 
 					if hErr != nil {
-						if errors.Is(hErr, video.ErrH264Unavailable) {
+						h264ErrCount++
+						if errors.Is(hErr, video.ErrH264Unavailable) || h264ErrCount >= 2 {
 							h264Disabled.Store(true)
 							streamMode.Store("tiles")
 							tileEnc.Reset()
+							forceFrame.Store(true)
+							rtcMu.Lock()
+							if rtcSess != nil {
+								rtcSess.Close()
+								rtcSess = nil
+							}
+							rtcMu.Unlock()
+							lastInfoMode = "Tiles"
+							lastInfoAt = time.Now()
+							sendStreamInfo("增量图块", "WS")
 						}
 					} else if len(pkts) > 0 {
+						h264ErrCount = 0
 						codecLabel := "H.264"
 						if h264Enc.Hardware() {
 							codecLabel = "H.264 硬编"
@@ -609,15 +632,27 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 				_, _, _, newBps, _ := abr.Current()
 				h264Enc.SetBitrate(newBps)
 			}
+		case "request_keyframe":
+			forceKeyframe.Store(true)
 		case "stream_mode":
 			switch msg.Mode {
 			case "h264_ws":
 				if hasH264 && !h264Disabled.Load() {
 					streamMode.Store("h264_ws")
 					forceKeyframe.Store(true)
+				} else {
+					streamMode.Store("tiles")
+					forceFrame.Store(true)
+					sendStreamInfo("增量图块", "WS")
 				}
 			case "tiles":
 				streamMode.Store("tiles")
+				rtcMu.Lock()
+				if rtcSess != nil {
+					rtcSess.Close()
+					rtcSess = nil
+				}
+				rtcMu.Unlock()
 				forceFrame.Store(true)
 			}
 		case "webrtc_offer":

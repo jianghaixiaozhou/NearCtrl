@@ -3,10 +3,18 @@ package com.nearctrl.mobile.video
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.view.Surface
+import java.nio.ByteBuffer
+
+enum class DecodeStatus {
+    RENDERED,
+    QUEUED,
+    WAITING_KEYFRAME,
+    FAILED
+}
 
 /**
  * Hardware-accelerated H.264 (AVC) Annex-B decoder backed by Android's built-in MediaCodec.
- * Renders directly to a TextureView Surface with zero extra APK dependencies.
+ * Extracts SPS/PPS (csd-0/csd-1) from Annex-B keyframes and renders directly to a TextureView Surface.
  */
 class H264SurfaceDecoder {
     private val lock = Any()
@@ -26,27 +34,27 @@ class H264SurfaceDecoder {
         }
     }
 
-    fun decode(width: Int, height: Int, keyframe: Boolean, annexB: ByteArray): Boolean {
-        if (width <= 0 || height <= 0 || annexB.isEmpty()) return false
+    fun decode(width: Int, height: Int, keyframe: Boolean, annexB: ByteArray): DecodeStatus {
+        if (width <= 0 || height <= 0 || annexB.isEmpty()) return DecodeStatus.FAILED
         synchronized(lock) {
-            val s = surface ?: return false
-            if (!s.isValid) return false
+            val s = surface ?: return DecodeStatus.WAITING_KEYFRAME
+            if (!s.isValid) return DecodeStatus.WAITING_KEYFRAME
 
             if (codec == null || configuredW != width || configuredH != height) {
                 if (!keyframe) {
                     waitingForKeyframe = true
-                    return true
+                    return DecodeStatus.WAITING_KEYFRAME
                 }
-                if (!configureLocked(s, width, height)) {
-                    return false
+                if (!configureLocked(s, width, height, annexB)) {
+                    return DecodeStatus.FAILED
                 }
             }
             if (waitingForKeyframe) {
-                if (!keyframe) return true
+                if (!keyframe) return DecodeStatus.WAITING_KEYFRAME
                 waitingForKeyframe = false
             }
 
-            val mc = codec ?: return false
+            val mc = codec ?: return DecodeStatus.FAILED
             return try {
                 val inIdx = mc.dequeueInputBuffer(15_000L)
                 if (inIdx >= 0) {
@@ -59,17 +67,28 @@ class H264SurfaceDecoder {
                         mc.queueInputBuffer(inIdx, 0, annexB.size, ptsUs, flags)
                     }
                 }
+                var rendered = false
                 val info = MediaCodec.BufferInfo()
-                var outIdx = mc.dequeueOutputBuffer(info, 0L)
-                while (outIdx >= 0) {
-                    mc.releaseOutputBuffer(outIdx, true)
-                    outIdx = mc.dequeueOutputBuffer(info, 0L)
+                var timeoutUs = if (keyframe) 8_000L else 2_000L
+                while (true) {
+                    val outIdx = mc.dequeueOutputBuffer(info, timeoutUs)
+                    timeoutUs = 0L
+                    when {
+                        outIdx >= 0 -> {
+                            mc.releaseOutputBuffer(outIdx, true)
+                            rendered = true
+                        }
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            continue
+                        }
+                        else -> break
+                    }
                 }
-                true
+                if (rendered) DecodeStatus.RENDERED else DecodeStatus.QUEUED
             } catch (_: Exception) {
                 releaseCodecLocked()
                 waitingForKeyframe = true
-                false
+                DecodeStatus.FAILED
             }
         }
     }
@@ -81,11 +100,17 @@ class H264SurfaceDecoder {
         }
     }
 
-    private fun configureLocked(s: Surface, w: Int, h: Int): Boolean {
+    private fun configureLocked(s: Surface, w: Int, h: Int, keyframeAnnexB: ByteArray): Boolean {
         releaseCodecLocked()
         return try {
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
-            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, w * h)
+            val (sps, pps) = extractSpsPps(keyframeAnnexB)
+            if (sps != null) {
+                format.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+            }
+            if (pps != null) {
+                format.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+            }
             val mc = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             mc.configure(format, s, null, 0)
             mc.start()
@@ -98,6 +123,39 @@ class H264SurfaceDecoder {
             releaseCodecLocked()
             false
         }
+    }
+
+    private fun extractSpsPps(data: ByteArray): Pair<ByteArray?, ByteArray?> {
+        val starts = ArrayList<Pair<Int, Int>>() // (startCodeOffset, nalPayloadOffset)
+        var i = 0
+        while (i + 3 < data.size) {
+            if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
+                if (data[i + 2].toInt() == 1) {
+                    starts.add(i to (i + 3))
+                    i += 3
+                    continue
+                } else if (i + 4 < data.size && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1) {
+                    starts.add(i to (i + 4))
+                    i += 4
+                    continue
+                }
+            }
+            i++
+        }
+        var sps: ByteArray? = null
+        var pps: ByteArray? = null
+        for (idx in starts.indices) {
+            val (scPos, payloadPos) = starts[idx]
+            val endPos = if (idx + 1 < starts.size) starts[idx + 1].first else data.size
+            if (payloadPos >= endPos) continue
+            val nalType = data[payloadPos].toInt() and 0x1F
+            if (nalType == 7 && sps == null) {
+                sps = data.copyOfRange(scPos, endPos)
+            } else if (nalType == 8 && pps == null) {
+                pps = data.copyOfRange(scPos, endPos)
+            }
+        }
+        return sps to pps
     }
 
     private fun releaseCodecLocked() {

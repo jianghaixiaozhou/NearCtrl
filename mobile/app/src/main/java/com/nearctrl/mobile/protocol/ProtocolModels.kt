@@ -42,6 +42,7 @@ sealed interface ConnectionState {
         val monitors: List<RemoteMonitor> = emptyList(),
         val activeMonitorIndex: Int = 0,
         val h264Enabled: Boolean = false,
+        val h264Ready: Boolean = false,
         val videoWidth: Int = 0,
         val videoHeight: Int = 0,
         val streamBadge: String = ""

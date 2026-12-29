@@ -497,9 +497,9 @@ fun RemoteScreen(
                 },
             contentAlignment = Alignment.Center
         ) {
-            val hasVideo = connected.h264Enabled && connected.videoWidth > 0 && connected.videoHeight > 0
-            if (hasVideo || frame != null) {
-                if (hasVideo) {
+            val mountVideo = connected.h264Enabled && connected.videoWidth > 0 && connected.videoHeight > 0
+            if (mountVideo || frame != null) {
+                if (mountVideo) {
                     val density = LocalDensity.current
                     val vw = viewportSize.width.toFloat().coerceAtLeast(1f)
                     val vh = viewportSize.height.toFloat().coerceAtLeast(1f)
@@ -537,7 +537,8 @@ fun RemoteScreen(
                                 translationY = panOffset.y
                             )
                     )
-                } else if (frame != null) {
+                }
+                if (!connected.h264Ready && frame != null) {
                     Image(
                         bitmap = frame.asImageBitmap(),
                         contentDescription = "Remote Screen",

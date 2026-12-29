@@ -560,6 +560,7 @@
       renderedSeq: 0,
       pc: null,
       statsTimer: null,
+      rtcWatchdog: null,
       lastRttMs: 25,
       prevPacketsLost: 0,
       prevPacketsRecv: 0,
@@ -973,6 +974,9 @@
             const mbps = msg.bitrate_kbps ? `${(msg.bitrate_kbps / 1000).toFixed(1)}M` : '';
             const modeTag = msg.auto ? '动态' : '固定';
             $('streamBadge').textContent = `${msg.codec || ''} · ${msg.transport || ''} · ${msg.fps || ''}fps ${mbps} (${modeTag})`.trim();
+            if (msg.transport === 'WS' && state.useVideo) {
+              stopWebRTC();
+            }
           } else if (msg.type === 'webrtc_answer' && state.pc && msg.sdp) {
             state.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).catch(() => {});
           } else if (msg.type === 'webrtc_ice' && state.pc && msg.candidate) {
@@ -1105,23 +1109,51 @@
             ws.send(JSON.stringify({ type: 'webrtc_ice', candidate: e.candidate.toJSON() }));
           }
         };
+        const activateVideoIfReady = () => {
+          const video = $('remoteVideo');
+          if (!state.pc || !video || video.videoWidth <= 0 || video.videoHeight <= 0) return;
+          if (state.rtcWatchdog) {
+            clearTimeout(state.rtcWatchdog);
+            state.rtcWatchdog = null;
+          }
+          if (!state.useVideo) {
+            state.useVideo = true;
+            $('remoteCanvas').style.display = 'none';
+            video.style.display = 'block';
+          }
+          fitRemoteCanvas();
+        };
+
         pc.ontrack = (e) => {
           const video = $('remoteVideo');
           video.srcObject = e.streams[0] || new MediaStream([e.track]);
-          video.play().catch(() => {});
-          state.useVideo = true;
-          $('remoteCanvas').style.display = 'none';
-          video.style.display = 'block';
-          fitRemoteCanvas();
+          video.onloadeddata = activateVideoIfReady;
+          video.onplaying = activateVideoIfReady;
+          video.onresize = activateVideoIfReady;
+          video.play().then(activateVideoIfReady).catch(() => {});
         };
         pc.onconnectionstatechange = () => {
-          if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
-            state.useVideo = false;
-            $('remoteVideo').style.display = 'none';
-            $('remoteCanvas').style.display = 'block';
-            fitRemoteCanvas();
+          if (pc.connectionState === 'connected' && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'request_keyframe' }));
+          } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
+            stopWebRTC();
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'stream_mode', mode: 'tiles' }));
+            }
           }
         };
+
+        // Watchdog: if WebRTC UDP cannot deliver a decoded video frame within 4.5s (e.g., firewall blocks UDP),
+        // seamlessly keep dirty-tile WS stream active with zero black screen.
+        state.rtcWatchdog = setTimeout(() => {
+          state.rtcWatchdog = null;
+          if (!state.useVideo && state.pc === pc) {
+            stopWebRTC();
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'stream_mode', mode: 'tiles' }));
+            }
+          }
+        }, 4500);
 
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
@@ -1160,6 +1192,10 @@
     }
 
     function stopWebRTC() {
+      if (state.rtcWatchdog) {
+        clearTimeout(state.rtcWatchdog);
+        state.rtcWatchdog = null;
+      }
       if (state.statsTimer) {
         clearInterval(state.statsTimer);
         state.statsTimer = null;

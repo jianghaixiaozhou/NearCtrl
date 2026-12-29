@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import android.view.Surface
+import com.nearctrl.mobile.video.DecodeStatus
 import com.nearctrl.mobile.video.H264SurfaceDecoder
 import android.util.Base64
 import com.nearctrl.mobile.protocol.AuthCrypto
@@ -56,6 +57,8 @@ class RemoteClient(private val scope: CoroutineScope) {
     private var backingBitmap: Bitmap? = null
     private val h264Decoder = H264SurfaceDecoder()
     private var pingJob: Job? = null
+    private var h264WatchdogJob: Job? = null
+    private var h264FailCount: Int = 0
 
     fun connect(hostAddress: String, rawDeviceId: String, code: String) {
         disconnect()
@@ -102,11 +105,23 @@ class RemoteClient(private val scope: CoroutineScope) {
                     }
                     AuthCrypto.FRAME_TYPE_H264 -> {
                         val pkt = AuthCrypto.decodeH264Frame(raw) ?: return
+                        val status = h264Decoder.decode(pkt.width, pkt.height, pkt.keyframe, pkt.annexB)
                         val cur = _state.value
-                        if (cur is ConnectionState.Connected && (cur.videoWidth != pkt.width || cur.videoHeight != pkt.height)) {
+                        if (status == DecodeStatus.RENDERED) {
+                            h264FailCount = 0
+                            h264WatchdogJob?.cancel()
+                            h264WatchdogJob = null
+                            if (cur is ConnectionState.Connected && (!cur.h264Ready || cur.videoWidth != pkt.width || cur.videoHeight != pkt.height)) {
+                                _state.value = cur.copy(h264Ready = true, videoWidth = pkt.width, videoHeight = pkt.height)
+                            }
+                        } else if (status == DecodeStatus.FAILED) {
+                            h264FailCount++
+                            if (h264FailCount >= 2) {
+                                fallbackToTiles()
+                            }
+                        } else if (cur is ConnectionState.Connected && (cur.videoWidth != pkt.width || cur.videoHeight != pkt.height)) {
                             _state.value = cur.copy(videoWidth = pkt.width, videoHeight = pkt.height)
                         }
-                        h264Decoder.decode(pkt.width, pkt.height, pkt.keyframe, pkt.annexB)
                         ws.send("{\"type\":\"frame_ack\"}")
                     }
                 }
@@ -128,9 +143,50 @@ class RemoteClient(private val scope: CoroutineScope) {
 
     fun attachVideoSurface(surface: Surface?) {
         h264Decoder.setSurface(surface)
+        if (surface != null) {
+            val cur = _state.value
+            if (cur is ConnectionState.Connected && cur.h264Enabled) {
+                h264FailCount = 0
+                sendJson(JSONObject().apply {
+                    put("type", "stream_mode")
+                    put("mode", "h264_ws")
+                })
+                sendJson(JSONObject().apply {
+                    put("type", "request_keyframe")
+                })
+                startH264Watchdog()
+            }
+        }
+    }
+
+    private fun startH264Watchdog() {
+        h264WatchdogJob?.cancel()
+        h264WatchdogJob = scope.launch(Dispatchers.IO) {
+            delay(3500L)
+            val cur = _state.value
+            if (cur is ConnectionState.Connected && cur.h264Enabled && !cur.h264Ready) {
+                fallbackToTiles()
+            }
+        }
+    }
+
+    private fun fallbackToTiles() {
+        h264WatchdogJob?.cancel()
+        h264WatchdogJob = null
+        val cur = _state.value
+        if (cur is ConnectionState.Connected && (cur.h264Enabled || cur.h264Ready)) {
+            _state.value = cur.copy(h264Enabled = false, h264Ready = false)
+        }
+        sendJson(JSONObject().apply {
+            put("type", "stream_mode")
+            put("mode", "tiles")
+        })
     }
 
     fun disconnect() {
+        h264WatchdogJob?.cancel()
+        h264WatchdogJob = null
+        h264FailCount = 0
         h264Decoder.release()
         stopPing()
         webSocket?.close(1000, "user_disconnect")
@@ -355,12 +411,7 @@ class RemoteClient(private val scope: CoroutineScope) {
                         videoWidth = msg.optInt("width", 0),
                         videoHeight = msg.optInt("height", 0)
                     )
-                    if (hasH264) {
-                        ws.send(JSONObject().apply {
-                            put("type", "stream_mode")
-                            put("mode", "h264_ws")
-                        }.toString())
-                    }
+                    // Wait for TextureView Surface attach before switching from tiles to h264_ws
                     startPing()
                 }
                 "monitor_changed" -> {
