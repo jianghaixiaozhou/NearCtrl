@@ -1,10 +1,14 @@
 package com.nearctrl.mobile
 
 import com.nearctrl.mobile.protocol.AuthCrypto
+import com.nearctrl.mobile.protocol.RecentDevice
+import com.nearctrl.mobile.protocol.RecentDeviceHelper
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AuthCryptoTest {
@@ -27,8 +31,8 @@ class AuthCryptoTest {
     fun decodeJpegFrameParsesHeaderAndPayload() {
         val raw = byteArrayOf(
             0x01,
-            0x07, 0x80.toByte(), // 1920
-            0x04, 0x38,          // 1080
+            0x07, 0x80.toByte(),
+            0x04, 0x38,
             0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()
         )
         val frame = AuthCrypto.decodeJpegFrame(raw)
@@ -40,5 +44,26 @@ class AuthCryptoTest {
             frame.jpegBytes
         )
         assertNull(AuthCrypto.decodeJpegFrame(byteArrayOf(0x02, 0x00, 0x01, 0x00, 0x01)))
+    }
+
+    @Test
+    fun recentDevicesUpsertRemoveAndTailscaleDetection() {
+        val d1 = RecentDevice("111 222 333", "Work-PC", "100.88.1.10:48901", 100L)
+        val d2 = RecentDevice("444555666", "Home-PC", "192.168.1.20:48901", 200L)
+        val d1Updated = RecentDevice("111222333", "Work-PC-New", "100.88.1.12:48901", 300L)
+
+        var list = RecentDeviceHelper.upsert(emptyList(), d1)
+        list = RecentDeviceHelper.upsert(list, d2)
+        list = RecentDeviceHelper.upsert(list, d1Updated)
+
+        assertEquals(2, list.size)
+        assertEquals("111222333", list[0].id)
+        assertEquals("100.88.1.12:48901", list[0].address)
+        assertTrue(RecentDeviceHelper.isTailscaleAddress(list[0].address))
+        assertFalse(RecentDeviceHelper.isTailscaleAddress(list[1].address))
+
+        val afterRemove = RecentDeviceHelper.remove(list, "111222333")
+        assertEquals(1, afterRemove.size)
+        assertEquals("444555666", afterRemove[0].id)
     }
 }

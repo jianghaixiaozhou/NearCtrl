@@ -36,12 +36,16 @@ import androidx.compose.ui.unit.sp
 import com.nearctrl.mobile.protocol.AuthCrypto
 import com.nearctrl.mobile.protocol.ConnectionState
 import com.nearctrl.mobile.protocol.LanPeer
+import com.nearctrl.mobile.protocol.RecentDevice
+import com.nearctrl.mobile.protocol.RecentDeviceHelper
 
 @Composable
 fun HomeScreen(
+    recentDevices: List<RecentDevice>,
     peers: List<LanPeer>,
     connectionState: ConnectionState,
-    onConnect: (hostAddr: String, deviceId: String, code: String) -> Unit
+    onConnect: (hostAddr: String, deviceId: String, code: String) -> Unit,
+    onRemoveRecent: (deviceId: String) -> Unit
 ) {
     var deviceId by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
@@ -55,171 +59,225 @@ fun HomeScreen(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background
     ) { padding ->
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
                 .padding(horizontal = 24.dp, vertical = 20.dp)
         ) {
-            Text(
-                text = "NearCtrl",
-                fontSize = 24.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "局域网免账号远程控制 · 输入 ID 与验证码即连",
-                fontSize = 14.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            item {
+                Text(
+                    text = "NearCtrl",
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "局域网 / Tailscale 免账号远程控制",
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
 
-            Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(22.dp))
 
-            OutlinedTextField(
-                value = deviceId,
-                onValueChange = {
-                    deviceId = it
-                    localError = null
-                },
-                label = { Text("对方设备 ID（9位数字）") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            OutlinedTextField(
-                value = code,
-                onValueChange = {
-                    code = it
-                    localError = null
-                },
-                label = { Text("验证码（临时或长期）") },
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            if (showManualIp) {
-                Spacer(modifier = Modifier.height(12.dp))
                 OutlinedTextField(
-                    value = manualIp,
-                    onValueChange = { manualIp = it },
-                    label = { Text("手动指定局域网 IP（如 192.168.1.100:48901）") },
+                    value = deviceId,
+                    onValueChange = {
+                        deviceId = it
+                        localError = null
+                    },
+                    label = { Text("对方设备 ID（9位数字）") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth()
                 )
-            }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
-            ) {
-                TextButton(onClick = { showManualIp = !showManualIp }) {
-                    Text(if (showManualIp) "隐藏手动 IP" else "手动指定 IP")
+                Spacer(modifier = Modifier.height(12.dp))
+
+                OutlinedTextField(
+                    value = code,
+                    onValueChange = {
+                        code = it
+                        localError = null
+                    },
+                    label = { Text("验证码（临时或长期）") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (showManualIp || manualIp.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = manualIp,
+                        onValueChange = { manualIp = it },
+                        label = { Text("Tailscale 或局域网 IP（如 100.88.1.5:48901）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = { showManualIp = !showManualIp }) {
+                        Text(if (showManualIp) "收起 IP 输入" else "填写 Tailscale / 手动 IP")
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        val cleanId = AuthCrypto.normalizeDeviceId(deviceId)
+                        if (cleanId.length != 9) {
+                            localError = "请输入 9 位数字设备 ID"
+                            return@Button
+                        }
+                        if (code.isBlank()) {
+                            localError = "请输入临时或长期验证码"
+                            return@Button
+                        }
+                        val targetAddr = manualIp.trim()
+                            .ifEmpty { peers.firstOrNull { it.id == cleanId }?.let { "${it.ip}:${it.port}" }.orEmpty() }
+                            .ifEmpty { recentDevices.firstOrNull { it.id == cleanId }?.address.orEmpty() }
+                        if (targetAddr.isEmpty()) {
+                            localError = "未发现该设备地址，请填写对方 Tailscale 或局域网 IP"
+                            showManualIp = true
+                            return@Button
+                        }
+                        localError = null
+                        onConnect(targetAddr, cleanId, code.trim())
+                    },
+                    enabled = !isConnecting,
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                ) {
+                    Text(
+                        text = if (isConnecting) "正在连接…" else "连接电脑",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                if (errorMsg != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = errorMsg,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.error
+                    )
                 }
             }
 
-            Button(
-                onClick = {
-                    val cleanId = AuthCrypto.normalizeDeviceId(deviceId)
-                    if (cleanId.length != 9) {
-                        localError = "请输入 9 位数字设备 ID"
-                        return@Button
-                    }
-                    if (code.isBlank()) {
-                        localError = "请输入临时或长期验证码"
-                        return@Button
-                    }
-                    val targetAddr = manualIp.trim().ifEmpty {
-                        peers.firstOrNull { it.id == cleanId }?.let { "${it.ip}:${it.port}" }.orEmpty()
-                    }
-                    if (targetAddr.isEmpty()) {
-                        localError = "局域网未发现该设备，请展开并填写对方 IP"
-                        showManualIp = true
-                        return@Button
-                    }
-                    localError = null
-                    onConnect(targetAddr, cleanId, code.trim())
-                },
-                enabled = !isConnecting,
-                shape = RoundedCornerShape(6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-            ) {
-                Text(
-                    text = if (isConnecting) "正在连接…" else "连接电脑",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
+            if (recentDevices.isNotEmpty()) {
+                item {
+                    Spacer(modifier = Modifier.height(26.dp))
+                    Text(
+                        text = "最近连接（点击直接填入或连接）",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                }
 
-            if (errorMsg != null) {
-                Spacer(modifier = Modifier.height(10.dp))
-                Text(
-                    text = errorMsg,
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.error
-                )
-            }
-
-            Spacer(modifier = Modifier.height(28.dp))
-
-            Text(
-                text = "局域网在线设备",
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-
-            if (peers.isEmpty()) {
-                Spacer(modifier = Modifier.height(16.dp))
-                Text(
-                    text = "正在扫描同一 Wi-Fi 下的 NearCtrl 电脑端…",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                LazyColumn(modifier = Modifier.fillMaxWidth()) {
-                    items(peers, key = { it.id }) { peer ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    deviceId = AuthCrypto.formatDeviceId(peer.id)
-                                    manualIp = "${peer.ip}:${peer.port}"
-                                    localError = null
+                items(recentDevices, key = { "recent-${it.id}" }) { dev ->
+                    val prefix = if (RecentDeviceHelper.isTailscaleAddress(dev.address)) "Tailscale " else ""
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                deviceId = AuthCrypto.formatDeviceId(dev.id)
+                                manualIp = dev.address
+                                localError = null
+                                if (code.isNotBlank() && !isConnecting) {
+                                    onConnect(dev.address, dev.id, code.trim())
                                 }
-                                .padding(vertical = 14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text(
-                                    text = peer.name,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = "${AuthCrypto.formatDeviceId(peer.id)} · ${peer.ip}:${peer.port}",
-                                    fontSize = 13.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
                             }
+                            .padding(vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "选择",
+                                text = dev.name,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "${AuthCrypto.formatDeviceId(dev.id)} · $prefix${dev.address}",
                                 fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.primary
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                        TextButton(onClick = { onRemoveRecent(dev.id) }) {
+                            Text("移除", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                }
+            }
+
+            item {
+                Spacer(modifier = Modifier.height(26.dp))
+                Text(
+                    text = "局域网自动发现",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            }
+
+            if (peers.isEmpty()) {
+                item {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = "正在扫描同局域网设备；使用 Tailscale 时请直接点上方最近连接或填写 100.x.y.z 地址。",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                items(peers, key = { "peer-${it.id}" }) { peer ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                deviceId = AuthCrypto.formatDeviceId(peer.id)
+                                manualIp = "${peer.ip}:${peer.port}"
+                                localError = null
+                            }
+                            .padding(vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = peer.name,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "${AuthCrypto.formatDeviceId(peer.id)} · ${peer.ip}:${peer.port}",
+                                fontSize = 13.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            text = "选择",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
                 }
             }
         }

@@ -22,7 +22,7 @@ import (
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/ui"
 )
 
-const AppVersion = "1.0.0"
+const AppVersion = "1.1.0"
 
 type Server struct {
 	cfgPath   string
@@ -52,13 +52,14 @@ func New(cfgPath string, cfg *config.Config, authMgr *auth.Manager, disc *discov
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Public LAN info & remote desktop websocket
+	// Public LAN / Tailscale info & remote desktop websocket
 	mux.HandleFunc("/api/ping", s.handlePing)
 	mux.HandleFunc("/ws/remote", s.handleRemoteWS)
 
 	// Loopback-only local management API
 	mux.HandleFunc("/api/local/status", s.loopbackOnly(s.handleLocalStatus))
 	mux.HandleFunc("/api/local/peers", s.loopbackOnly(s.handleLocalPeers))
+	mux.HandleFunc("/api/local/recent", s.loopbackOnly(s.handleLocalRecent))
 	mux.HandleFunc("/api/local/temp/refresh", s.loopbackOnly(s.handleRefreshTemp))
 	mux.HandleFunc("/api/local/temp/policy", s.loopbackOnly(s.handleTempPolicy))
 	mux.HandleFunc("/api/local/permanent", s.loopbackOnly(s.handleSetPermanent))
@@ -117,6 +118,45 @@ func (s *Server) handleLocalPeers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.discovery.Peers())
+}
+
+func (s *Server) handleLocalRecent(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		s.mu.Lock()
+		list := make([]config.RecentDevice, len(s.cfg.RecentDevices))
+		copy(list, s.cfg.RecentDevices)
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, list)
+	case http.MethodPost:
+		var req config.RecentDevice
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		s.cfg.UpsertRecent(req)
+		list := make([]config.RecentDevice, len(s.cfg.RecentDevices))
+		copy(list, s.cfg.RecentDevices)
+		if s.cfgPath != "" {
+			_ = config.Save(s.cfgPath, s.cfg)
+		}
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, list)
+	case http.MethodDelete:
+		id := r.URL.Query().Get("id")
+		s.mu.Lock()
+		s.cfg.RemoveRecent(id)
+		list := make([]config.RecentDevice, len(s.cfg.RecentDevices))
+		copy(list, s.cfg.RecentDevices)
+		if s.cfgPath != "" {
+			_ = config.Save(s.cfgPath, s.cfg)
+		}
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, list)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 func (s *Server) handleRefreshTemp(w http.ResponseWriter, r *http.Request) {

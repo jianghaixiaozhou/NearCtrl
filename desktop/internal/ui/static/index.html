@@ -31,7 +31,6 @@
       -webkit-font-smoothing: antialiased;
     }
 
-    /* Full-bleed workspace */
     .shell {
       min-height: 100vh;
       display: flex;
@@ -76,10 +75,10 @@
       width: 100%;
       max-width: 960px;
       margin: 0 auto;
-      padding: 36px 28px 48px;
+      padding: 32px 28px 48px;
       display: flex;
       flex-direction: column;
-      gap: 36px;
+      gap: 32px;
     }
 
     h2 {
@@ -89,7 +88,6 @@
       margin-bottom: 14px;
     }
 
-    /* Section 1: This device */
     .identity-strip {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -161,7 +159,6 @@
       cursor: pointer;
     }
 
-    /* Section 2: Connect */
     .connect-form {
       display: grid;
       grid-template-columns: 1fr 1fr auto;
@@ -196,9 +193,7 @@
       outline: none;
     }
 
-    input:focus {
-      border-color: var(--primary);
-    }
+    input:focus { border-color: var(--primary); }
 
     button {
       height: 44px;
@@ -227,6 +222,15 @@
     }
     .btn-ghost:hover { background: #e9eef5; }
 
+    .btn-text {
+      height: 30px;
+      padding: 0 8px;
+      font-size: 13px;
+      background: transparent;
+      color: var(--muted);
+    }
+    .btn-text:hover { color: var(--danger); }
+
     .btn-danger {
       background: var(--danger);
       color: #ffffff;
@@ -238,6 +242,7 @@
     .manual-ip {
       margin-top: 10px;
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 12px;
       font-size: 13px;
@@ -246,7 +251,7 @@
 
     .manual-ip input {
       height: 34px;
-      width: 220px;
+      width: 240px;
       font-size: 13px;
     }
 
@@ -261,7 +266,6 @@
       font-size: 13px;
     }
 
-    /* Section 3: LAN Peers */
     .peer-list {
       border-top: 1px solid var(--border);
     }
@@ -288,8 +292,14 @@
       font-family: var(--font-mono);
     }
 
+    .peer-actions {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
     .empty-hint {
-      padding: 18px 0;
+      padding: 16px 0;
       font-size: 13px;
       color: var(--muted);
     }
@@ -303,7 +313,6 @@
 
     .msg-bar.ok { color: var(--ok); }
 
-    /* Fullscreen Remote Viewer */
     .viewer {
       position: fixed;
       inset: 0;
@@ -368,12 +377,12 @@
         <span class="status-dot"></span>
         <span>NearCtrl</span>
       </div>
-      <div class="host-meta" id="hostMeta">局域网就绪</div>
+      <div class="host-meta" id="hostMeta">托盘常驻就绪</div>
     </header>
 
     <main>
       <section>
-        <h2>本机识别信息</h2>
+        <h2>本机识别信息（关闭窗口后仍在系统托盘常驻）</h2>
         <div class="identity-strip">
           <div class="id-row">
             <div>
@@ -434,16 +443,23 @@
           <button type="submit" class="btn-primary">连接</button>
         </form>
         <div class="manual-ip">
-          <span>可选：手动指定局域网 IP（若自动发现不可用）</span>
-          <input type="text" id="manualIp" placeholder="例如 192.168.1.100:48901" />
+          <span>Tailscale 或指定 IP（连接成功后自动记住）</span>
+          <input type="text" id="manualIp" placeholder="例如 100.88.1.5:48901" />
         </div>
         <div class="msg-bar" id="statusMsg"></div>
       </section>
 
       <section>
-        <h2>局域网在线设备</h2>
+        <h2>最近连接（点击直接填入 ID 与 Tailscale / 局域网地址）</h2>
+        <div class="peer-list" id="recentList">
+          <div class="empty-hint">暂无连接记录，成功连接任意设备后将自动保存。</div>
+        </div>
+      </section>
+
+      <section>
+        <h2>局域网自动发现</h2>
         <div class="peer-list" id="peerList">
-          <div class="empty-hint">正在扫描局域网内的 NearCtrl 设备…</div>
+          <div class="empty-hint">正在扫描同局域网内的 NearCtrl 设备…</div>
         </div>
       </section>
     </main>
@@ -471,9 +487,9 @@
     const state = {
       self: null,
       peers: [],
+      recent: [],
       ws: null,
       pingTimer: null,
-      lastFrameUrl: null,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -493,7 +509,13 @@
       return c.length === 9 ? `${c.slice(0,3)} ${c.slice(3,6)} ${c.slice(6,9)}` : c;
     }
 
-    // Pure-JS SHA-256 + HMAC-SHA256 so auth works on any HTTP LAN origin
+    function isTailscaleAddr(addr) {
+      const m = /^100\.(\d+)\./.exec((addr || '').trim());
+      if (!m) return false;
+      const second = parseInt(m[1], 10);
+      return second >= 64 && second <= 127;
+    }
+
     function sha256Bytes(msgBytes) {
       const K = [
         0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
@@ -588,8 +610,61 @@
       $('permStatus').textContent = data.has_permanent_code
         ? (data.permanent_enabled ? '已启用长期验证码（本地哈希加密存储）' : '已保存长期验证码（当前未启用）')
         : '尚未设置长期验证码';
-      const ips = (data.local_ips || []).join(', ');
+      const ips = (data.local_ips || []).map(ip => isTailscaleAddr(ip) ? `Tailscale ${ip}` : ip).join(' · ');
       $('hostMeta').textContent = `${data.device_name} · ${ips}:${data.service_port}`;
+    }
+
+    async function loadRecent() {
+      const res = await fetch('/api/local/recent');
+      if (!res.ok) return;
+      const recent = await res.json();
+      state.recent = recent;
+      const list = $('recentList');
+      if (!recent.length) {
+        list.innerHTML = '<div class="empty-hint">暂无连接记录，成功连接任意设备后将自动保存。</div>';
+        return;
+      }
+      list.innerHTML = recent.map(d => `
+        <div class="peer-item" data-id="${d.id}" data-addr="${d.address}">
+          <div>
+            <div class="peer-name">${d.name || formatId(d.id)}</div>
+            <div class="peer-sub">${formatId(d.id)} · ${isTailscaleAddr(d.address) ? 'Tailscale ' : ''}${d.address}</div>
+          </div>
+          <div class="peer-actions">
+            <span class="peer-sub" style="color:var(--primary);">选择连接</span>
+            <button class="btn-text" data-del="${d.id}" title="移除记录">移除</button>
+          </div>
+        </div>
+      `).join('');
+      list.querySelectorAll('.peer-item').forEach(el => {
+        el.addEventListener('click', (ev) => {
+          if (ev.target && ev.target.dataset && ev.target.dataset.del) return;
+          $('targetId').value = formatId(el.dataset.id);
+          $('manualIp').value = el.dataset.addr;
+          if ($('targetCode').value.trim()) {
+            connectRemote(el.dataset.addr, el.dataset.id, $('targetCode').value.trim());
+          } else {
+            $('targetCode').focus();
+            setMsg('已填入设备 ID 与地址，请输入验证码后回车连接', true);
+          }
+        });
+      });
+      list.querySelectorAll('button[data-del]').forEach(btn => {
+        btn.addEventListener('click', async (ev) => {
+          ev.stopPropagation();
+          await fetch(`/api/local/recent?id=${encodeURIComponent(btn.dataset.del)}`, { method: 'DELETE' });
+          await loadRecent();
+        });
+      });
+    }
+
+    async function saveRecent(id, name, address) {
+      await fetch('/api/local/recent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, name, address }),
+      });
+      await loadRecent();
     }
 
     async function loadPeers() {
@@ -599,7 +674,7 @@
       state.peers = peers;
       const list = $('peerList');
       if (!peers.length) {
-        list.innerHTML = '<div class="empty-hint">暂未发现其他局域网设备，可直接输入 IP 连接。</div>';
+        list.innerHTML = '<div class="empty-hint">暂未发现同局域网设备；如使用 Tailscale，请直接填写 100.x.y.z 地址。</div>';
         return;
       }
       list.innerHTML = peers.map(p => `
@@ -698,7 +773,11 @@
         if (peer) addr = `${peer.ip}:${peer.port}`;
       }
       if (!addr) {
-        setMsg('局域网中未发现该设备 ID，请在下方填写对方 IP:端口');
+        const rec = state.recent.find(d => d.id === targetId);
+        if (rec) addr = rec.address;
+      }
+      if (!addr) {
+        setMsg('未发现该设备地址，请在下方填写对方 Tailscale 或局域网 IP');
         return;
       }
       if (!addr.includes(':')) addr += ':48901';
@@ -724,12 +803,14 @@
               type: 'auth',
               device_id: targetId,
               response: resp,
-              client_name: state.self ? state.self.device_name : 'NearCtrl-Web',
+              client_name: state.self ? state.self.device_name : 'NearCtrl-Desktop',
             }));
           } else if (msg.type === 'auth_ok') {
             $('viewer').classList.add('active');
-            $('viewerTitle').textContent = `${msg.device_name || formatId(targetId)} · ${msg.mode === 'permanent' ? '长期码' : '临时码'}`;
+            const remoteName = msg.device_name || formatId(targetId);
+            $('viewerTitle').textContent = `${remoteName} · ${msg.mode === 'permanent' ? '长期码' : '临时码'}`;
             $('viewerStage').focus();
+            saveRecent(targetId, remoteName, addr);
             state.pingTimer = setInterval(() => {
               if (ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
@@ -847,6 +928,7 @@
     });
 
     loadSelf();
+    loadRecent();
     loadPeers();
     setInterval(loadPeers, 3000);
   </script>

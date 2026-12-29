@@ -9,6 +9,13 @@ data class LanPeer(
     val lastSeenMs: Long
 )
 
+data class RecentDevice(
+    val id: String,
+    val name: String,
+    val address: String,
+    val lastUsedAt: Long
+)
+
 enum class QualityPreset(
     val label: String,
     val fps: Int,
@@ -26,6 +33,7 @@ sealed interface ConnectionState {
     data class Connected(
         val deviceId: String,
         val deviceName: String,
+        val hostAddress: String,
         val authMode: String,
         val latencyMs: Long? = null
     ) : ConnectionState

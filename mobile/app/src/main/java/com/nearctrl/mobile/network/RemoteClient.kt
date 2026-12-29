@@ -52,7 +52,7 @@ class RemoteClient(private val scope: CoroutineScope) {
 
         webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onMessage(ws: WebSocket, text: String) {
-                handleTextMessage(ws, targetId, code, text)
+                handleTextMessage(ws, addr, targetId, code, text)
             }
 
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
@@ -65,7 +65,7 @@ class RemoteClient(private val scope: CoroutineScope) {
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 stopPing()
-                _state.value = ConnectionState.Error(t.message ?: "连接失败，请检查局域网地址或防火墙")
+                _state.value = ConnectionState.Error(t.message ?: "连接失败，请检查局域网或 Tailscale 地址")
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
@@ -153,7 +153,7 @@ class RemoteClient(private val scope: CoroutineScope) {
         })
     }
 
-    private fun handleTextMessage(ws: WebSocket, targetId: String, code: String, text: String) {
+    private fun handleTextMessage(ws: WebSocket, hostAddr: String, targetId: String, code: String, text: String) {
         try {
             val msg = JSONObject(text)
             when (msg.optString("type")) {
@@ -171,6 +171,7 @@ class RemoteClient(private val scope: CoroutineScope) {
                     _state.value = ConnectionState.Connected(
                         deviceId = msg.optString("device_id", targetId),
                         deviceName = msg.optString("device_name", AuthCrypto.formatDeviceId(targetId)),
+                        hostAddress = hostAddr,
                         authMode = msg.optString("mode", "temporary")
                     )
                     startPing()
