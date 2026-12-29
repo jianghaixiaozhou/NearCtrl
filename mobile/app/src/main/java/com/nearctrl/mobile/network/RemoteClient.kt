@@ -24,7 +24,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import java.net.Proxy
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -37,8 +40,13 @@ import java.util.concurrent.TimeUnit
 
 class RemoteClient(private val scope: CoroutineScope) {
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
+        .proxy(Proxy.NO_PROXY)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+        .retryOnConnectionFailure(true)
+        .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
         .build()
 
     private val _state = MutableStateFlow<ConnectionState>(ConnectionState.Idle)
@@ -61,6 +69,10 @@ class RemoteClient(private val scope: CoroutineScope) {
     private var h264FailCount: Int = 0
 
     fun connect(hostAddress: String, rawDeviceId: String, code: String) {
+        connectInternal(hostAddress, rawDeviceId, code, attempt = 0)
+    }
+
+    private fun connectInternal(hostAddress: String, rawDeviceId: String, code: String, attempt: Int) {
         disconnect()
         val targetId = AuthCrypto.normalizeDeviceId(rawDeviceId)
         val addr = if (hostAddress.contains(":")) hostAddress.trim() else "${hostAddress.trim()}:48901"
@@ -68,6 +80,7 @@ class RemoteClient(private val scope: CoroutineScope) {
 
         val request = Request.Builder()
             .url("ws://$addr/ws/remote")
+            .header("Connection", "Upgrade")
             .build()
 
         webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
@@ -128,8 +141,23 @@ class RemoteClient(private val scope: CoroutineScope) {
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                if (webSocket !== ws) return
                 stopPing()
-                _state.value = ConnectionState.Error(t.message ?: "连接失败，请检查局域网或 Tailscale 地址")
+                val msg = t.message.orEmpty()
+                if (attempt == 0 && (msg.contains("unexpected end of stream", ignoreCase = true) || t is java.io.EOFException)) {
+                    scope.launch(Dispatchers.IO) {
+                        delay(350L)
+                        connectInternal(hostAddress, rawDeviceId, code, attempt = 1)
+                    }
+                    return
+                }
+                _state.value = ConnectionState.Error(
+                    if (msg.contains("unexpected end of stream", ignoreCase = true)) {
+                        "目标端中断了连接 ($addr)，请确认电脑端 NearCtrl 正在运行且防火墙放行 48901 端口"
+                    } else {
+                        msg.ifBlank { "连接失败，请检查局域网或 Tailscale 地址" }
+                    }
+                )
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {

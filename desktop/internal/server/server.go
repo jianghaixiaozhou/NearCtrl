@@ -30,7 +30,7 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
-const AppVersion = "2.0.1"
+const AppVersion = "2.0.2"
 
 type Server struct {
 	cfgPath    string
@@ -317,6 +317,9 @@ func (s *Server) persistConfig() {
 }
 
 func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		_ = recover()
+	}()
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -451,6 +454,9 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 
 	// Screen streaming goroutine: WebRTC H.264 / WS H.264 / Dirty-Tile MJPEG fallback
 	go func() {
+		defer func() {
+			_ = recover()
+		}()
 		tileEnc := capture.NewTileEncoder(128)
 		streamStart := time.Now()
 		lastInfoAt := time.Time{}

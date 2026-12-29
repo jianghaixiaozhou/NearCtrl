@@ -22,11 +22,24 @@ type EncodedPacket struct {
 	Duration  time.Duration
 }
 
+var (
+	h264AvailOnce sync.Once
+	h264AvailVal  bool
+)
+
 // H264Available reports whether the local OS provides a usable H.264 encoder
-// (Windows Media Foundation or macOS VideoToolbox).
+// (Windows Media Foundation or macOS VideoToolbox). Result is cached once and panic-safe.
 func H264Available() bool {
-	caps := h264.Capabilities()
-	return caps.Encode.Available
+	h264AvailOnce.Do(func() {
+		defer func() {
+			if r := recover(); r != nil {
+				h264AvailVal = false
+			}
+		}()
+		caps := h264.Capabilities()
+		h264AvailVal = caps.Encode.Available
+	})
+	return h264AvailVal
 }
 
 // H264Encoder wraps kolo-video's OS-native H.264 encoder with automatic even-size
