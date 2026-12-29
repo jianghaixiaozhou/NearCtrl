@@ -413,7 +413,7 @@
 
     #remoteCanvas {
       display: block;
-      cursor: default;
+      cursor: none;
       user-select: none;
     }
   </style>
@@ -424,7 +424,7 @@
       <div class="brand">
         <span class="status-dot"></span>
         <span>NearCtrl</span>
-        <span id="versionText" style="font-size:13px;font-weight:400;color:var(--muted);">v1.3.3</span>
+        <span id="versionText" style="font-size:13px;font-weight:400;color:var(--muted);">v1.4.0</span>
       </div>
       <div class="header-right">
         <div class="host-meta" id="hostMeta">托盘常驻就绪</div>
@@ -969,42 +969,87 @@
         }
 
         const view = new DataView(ev.data);
-        if (view.byteLength < 5 || view.getUint8(0) !== 1) return;
+        if (view.byteLength < 5) return;
+        const ftype = view.getUint8(0);
         const w = view.getUint16(1, false);
         const h = view.getUint16(3, false);
         const seq = ++state.frameSeq;
-        const blob = new Blob([ev.data.slice(5)], { type: 'image/jpeg' });
-        if (typeof createImageBitmap === 'function') {
-          createImageBitmap(blob).then(bmp => {
-            if (seq < state.renderedSeq) {
-              bmp.close();
-              return;
-            }
-            state.renderedSeq = seq;
-            if (canvas.width !== w || canvas.height !== h) {
-              canvas.width = w;
-              canvas.height = h;
-              fitRemoteCanvas();
-            }
-            ctx.drawImage(bmp, 0, 0, w, h);
-            bmp.close();
-          }).catch(() => {});
-        } else {
-          const url = URL.createObjectURL(blob);
-          const img = new Image();
-          img.onload = () => {
-            if (seq >= state.renderedSeq) {
-              state.renderedSeq = seq;
-              if (canvas.width !== w || canvas.height !== h) {
-                canvas.width = w;
-                canvas.height = h;
-                fitRemoteCanvas();
+
+        const sendAck = () => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send('{"type":"frame_ack"}');
+          }
+        };
+
+        if (ftype === 1) {
+          const blob = new Blob([ev.data.slice(5)], { type: 'image/jpeg' });
+          if (typeof createImageBitmap === 'function') {
+            createImageBitmap(blob).then(bmp => {
+              if (seq >= state.renderedSeq) {
+                state.renderedSeq = seq;
+                if (canvas.width !== w || canvas.height !== h) {
+                  canvas.width = w;
+                  canvas.height = h;
+                  fitRemoteCanvas();
+                }
+                ctx.drawImage(bmp, 0, 0, w, h);
               }
-              ctx.drawImage(img, 0, 0, w, h);
-            }
-            URL.revokeObjectURL(url);
-          };
-          img.src = url;
+              bmp.close();
+              sendAck();
+            }).catch(() => sendAck());
+          } else {
+            const url = URL.createObjectURL(blob);
+            const img = new Image();
+            img.onload = () => {
+              if (seq >= state.renderedSeq) {
+                state.renderedSeq = seq;
+                if (canvas.width !== w || canvas.height !== h) {
+                  canvas.width = w;
+                  canvas.height = h;
+                  fitRemoteCanvas();
+                }
+                ctx.drawImage(img, 0, 0, w, h);
+              }
+              URL.revokeObjectURL(url);
+              sendAck();
+            };
+            img.src = url;
+          }
+        } else if (ftype === 2 && view.byteLength >= 7) {
+          const count = view.getUint16(5, false);
+          let off = 7;
+          const patches = [];
+          for (let i = 0; i < count; i++) {
+            if (off + 12 > view.byteLength) break;
+            const tx = view.getUint16(off, false);
+            const ty = view.getUint16(off + 2, false);
+            const tw = view.getUint16(off + 4, false);
+            const th = view.getUint16(off + 6, false);
+            const len = view.getUint32(off + 8, false);
+            off += 12;
+            if (off + len > view.byteLength) break;
+            const blob = new Blob([ev.data.slice(off, off + len)], { type: 'image/jpeg' });
+            off += len;
+            patches.push({ tx, ty, tw, th, blob });
+          }
+          if (typeof createImageBitmap === 'function') {
+            Promise.all(patches.map(p => createImageBitmap(p.blob).then(bmp => ({ ...p, bmp }))))
+              .then(decoded => {
+                if (canvas.width !== w || canvas.height !== h) {
+                  canvas.width = w;
+                  canvas.height = h;
+                  fitRemoteCanvas();
+                }
+                for (const d of decoded) {
+                  ctx.drawImage(d.bmp, d.tx, d.ty, d.tw, d.th);
+                  d.bmp.close();
+                }
+                state.renderedSeq = Math.max(state.renderedSeq, seq);
+                sendAck();
+              }).catch(() => sendAck());
+          } else {
+            sendAck();
+          }
         }
       };
 
@@ -1130,8 +1175,12 @@
 
     const canvas = $('remoteCanvas');
     canvas.addEventListener('contextmenu', e => e.preventDefault());
+    let lastMouseMoveAt = 0;
     canvas.addEventListener('mousemove', e => {
       if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+      const now = performance.now();
+      if (now - lastMouseMoveAt < 16) return;
+      lastMouseMoveAt = now;
       const { x, y } = normCoords(e);
       state.ws.send(JSON.stringify({ type: 'mouse_move', x, y }));
     });

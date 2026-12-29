@@ -12,8 +12,23 @@ data class DecodedFrame(
     val jpegBytes: ByteArray
 )
 
+data class DecodedTile(
+    val x: Int,
+    val y: Int,
+    val w: Int,
+    val h: Int,
+    val jpegBytes: ByteArray
+)
+
+data class DecodedTilesFrame(
+    val width: Int,
+    val height: Int,
+    val tiles: List<DecodedTile>
+)
+
 object AuthCrypto {
     const val FRAME_TYPE_JPEG: Byte = 0x01
+    const val FRAME_TYPE_TILES: Byte = 0x02
     const val FRAME_HEADER_SIZE: Int = 5
 
     fun normalizeDeviceId(raw: String): String =
@@ -54,6 +69,33 @@ object AuthCrypto {
         }
         val payload = raw.copyOfRange(FRAME_HEADER_SIZE, raw.size)
         return DecodedFrame(width = width, height = height, jpegBytes = payload)
+    }
+
+    fun decodeTilesFrame(raw: ByteArray): DecodedTilesFrame? {
+        if (raw.size < 7 || raw[0] != FRAME_TYPE_TILES) {
+            return null
+        }
+        val hdr = ByteBuffer.wrap(raw, 1, 6).order(ByteOrder.BIG_ENDIAN)
+        val fullW = hdr.short.toInt() and 0xFFFF
+        val fullH = hdr.short.toInt() and 0xFFFF
+        val count = hdr.short.toInt() and 0xFFFF
+        if (fullW <= 0 || fullH <= 0) return null
+        var off = 7
+        val list = ArrayList<DecodedTile>(count)
+        for (i in 0 until count) {
+            if (off + 12 > raw.size) return null
+            val tb = ByteBuffer.wrap(raw, off, 12).order(ByteOrder.BIG_ENDIAN)
+            val tx = tb.short.toInt() and 0xFFFF
+            val ty = tb.short.toInt() and 0xFFFF
+            val tw = tb.short.toInt() and 0xFFFF
+            val th = tb.short.toInt() and 0xFFFF
+            val len = tb.int
+            off += 12
+            if (len < 0 || off + len > raw.size) return null
+            list.add(DecodedTile(tx, ty, tw, th, raw.copyOfRange(off, off + len)))
+            off += len
+        }
+        return DecodedTilesFrame(fullW, fullH, list)
     }
 
     private fun ByteArray.toHexString(): String {

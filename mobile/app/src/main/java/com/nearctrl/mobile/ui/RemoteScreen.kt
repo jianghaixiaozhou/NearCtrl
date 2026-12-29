@@ -39,7 +39,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -517,31 +516,15 @@ fun RemoteScreen(
                         )
                     }
 
-                    if (controlMode == ControlMode.MOUSE) {
+                    if (controlMode == ControlMode.MOUSE && isDragLocked) {
                         val pos = normToScreen(cursorNorm) ?: return@Canvas
                         val s = 1.dp.toPx()
-
-                        if (isDragLocked) {
-                            drawCircle(
-                                color = Color(0xFF0F62FE).copy(alpha = 0.85f),
-                                radius = 12 * s,
-                                center = pos,
-                                style = Stroke(width = 2.5f * s)
-                            )
-                        }
-
-                        val arrow = Path().apply {
-                            moveTo(pos.x, pos.y)
-                            lineTo(pos.x, pos.y + 20 * s)
-                            lineTo(pos.x + 5.5f * s, pos.y + 15.5f * s)
-                            lineTo(pos.x + 9.5f * s, pos.y + 23 * s)
-                            lineTo(pos.x + 12.5f * s, pos.y + 21.5f * s)
-                            lineTo(pos.x + 8.5f * s, pos.y + 14 * s)
-                            lineTo(pos.x + 15 * s, pos.y + 14 * s)
-                            close()
-                        }
-                        drawPath(arrow, color = Color.White)
-                        drawPath(arrow, color = Color(0xFF0F172A), style = Stroke(width = 1.8f * s))
+                        drawCircle(
+                            color = Color(0xFF0F62FE).copy(alpha = 0.85f),
+                            radius = 12 * s,
+                            center = pos,
+                            style = Stroke(width = 2.5f * s)
+                        )
                     }
                 }
             } else {

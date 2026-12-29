@@ -6,9 +6,19 @@ import (
 )
 
 const (
-	FrameTypeJPEG byte = 0x01
-	FrameHeader   int  = 5
+	FrameTypeJPEG  byte = 0x01
+	FrameTypeTiles byte = 0x02
+	FrameHeader    int  = 5
 )
+
+// TileFrame carries one dirty rectangle JPEG payload inside a FrameTypeTiles packet.
+type TileFrame struct {
+	X    int
+	Y    int
+	W    int
+	H    int
+	JPEG []byte
+}
 
 var ErrInvalidFrame = errors.New("invalid binary frame")
 
@@ -79,4 +89,58 @@ func DecodeJPEGFrame(raw []byte) (width, height int, jpegBytes []byte, err error
 	width = int(binary.BigEndian.Uint16(raw[1:3]))
 	height = int(binary.BigEndian.Uint16(raw[3:5]))
 	return width, height, raw[FrameHeader:], nil
+}
+
+// EncodeTilesFrame packs [0x02][uint16 fullW][uint16 fullH][uint16 count]
+// followed by [uint16 x][uint16 y][uint16 w][uint16 h][uint32 len][jpeg] per tile.
+func EncodeTilesFrame(fullW, fullH int, tiles []TileFrame) []byte {
+	total := 7
+	for _, t := range tiles {
+		total += 12 + len(t.JPEG)
+	}
+	buf := make([]byte, total)
+	buf[0] = FrameTypeTiles
+	binary.BigEndian.PutUint16(buf[1:3], uint16(fullW))
+	binary.BigEndian.PutUint16(buf[3:5], uint16(fullH))
+	binary.BigEndian.PutUint16(buf[5:7], uint16(len(tiles)))
+	off := 7
+	for _, t := range tiles {
+		binary.BigEndian.PutUint16(buf[off:off+2], uint16(t.X))
+		binary.BigEndian.PutUint16(buf[off+2:off+4], uint16(t.Y))
+		binary.BigEndian.PutUint16(buf[off+4:off+6], uint16(t.W))
+		binary.BigEndian.PutUint16(buf[off+6:off+8], uint16(t.H))
+		binary.BigEndian.PutUint32(buf[off+8:off+12], uint32(len(t.JPEG)))
+		copy(buf[off+12:off+12+len(t.JPEG)], t.JPEG)
+		off += 12 + len(t.JPEG)
+	}
+	return buf
+}
+
+// DecodeTilesFrame unpacks a FrameTypeTiles packet.
+func DecodeTilesFrame(raw []byte) (fullW, fullH int, tiles []TileFrame, err error) {
+	if len(raw) < 7 || raw[0] != FrameTypeTiles {
+		return 0, 0, nil, ErrInvalidFrame
+	}
+	fullW = int(binary.BigEndian.Uint16(raw[1:3]))
+	fullH = int(binary.BigEndian.Uint16(raw[3:5]))
+	count := int(binary.BigEndian.Uint16(raw[5:7]))
+	off := 7
+	tiles = make([]TileFrame, 0, count)
+	for i := 0; i < count; i++ {
+		if off+12 > len(raw) {
+			return 0, 0, nil, ErrInvalidFrame
+		}
+		x := int(binary.BigEndian.Uint16(raw[off : off+2]))
+		y := int(binary.BigEndian.Uint16(raw[off+2 : off+4]))
+		w := int(binary.BigEndian.Uint16(raw[off+4 : off+6]))
+		h := int(binary.BigEndian.Uint16(raw[off+6 : off+8]))
+		n := int(binary.BigEndian.Uint32(raw[off+8 : off+12]))
+		off += 12
+		if n < 0 || off+n > len(raw) {
+			return 0, 0, nil, ErrInvalidFrame
+		}
+		tiles = append(tiles, TileFrame{X: x, Y: y, W: w, H: h, JPEG: raw[off : off+n]})
+		off += n
+	}
+	return fullW, fullH, tiles, nil
 }

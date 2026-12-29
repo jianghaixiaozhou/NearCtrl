@@ -395,7 +395,7 @@ func (c *windowsCapturer) captureDXGI(outputIdx int) (*image.RGBA, error) {
 	}
 	if errors.Is(err, outputduplication.ErrNoImageYet) {
 		if c.dxgi.hasFrame {
-			return cloneRGBA(c.dxgi.buf), nil
+			return nil, ErrNoChange
 		}
 		return nil, err
 	}
@@ -411,8 +411,12 @@ func (c *windowsCapturer) Capture() (*image.RGBA, error) {
 	c.mu.RUnlock()
 
 	if idx >= 0 {
-		if img, err := c.captureDXGI(idx); err == nil && img != nil {
+		img, err := c.captureDXGI(idx)
+		if err == nil && img != nil {
 			return img, nil
+		}
+		if errors.Is(err, ErrNoChange) {
+			return nil, ErrNoChange
 		}
 	}
 	return c.captureGDI()

@@ -1,7 +1,7 @@
 package server
 
 import (
-	"bytes"
+	"errors"
 	"context"
 	"encoding/json"
 	"io/fs"
@@ -26,7 +26,7 @@ import (
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/updater"
 )
 
-const AppVersion = "1.3.3"
+const AppVersion = "1.4.0"
 
 type Server struct {
 	cfgPath    string
@@ -398,8 +398,11 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 	var writeMu sync.Mutex
 	var settingsMu sync.RWMutex
 	var forceFrame atomic.Bool
-	fps := 20
-	quality := 70
+	var inFlight atomic.Int32
+	var lastAckAt atomic.Int64
+	lastAckAt.Store(time.Now().UnixMilli())
+	fps := 24
+	quality := 68
 	scale := 0.8
 
 	writeJSONMsg := func(m protocol.Message) {
@@ -409,10 +412,9 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 		writeMu.Unlock()
 	}
 
-	// Screen streaming goroutine
+	// Screen streaming goroutine (dirty-tile delta + backpressure)
 	go func() {
-		var lastFrame []byte
-		lastSentAt := time.Time{}
+		enc := capture.NewTileEncoder(128)
 		for {
 			select {
 			case <-ctx.Done():
@@ -420,19 +422,41 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 			default:
 			}
 
+			// Backpressure: cap unacknowledged frames in flight to 2 (auto-release after 350ms for older clients)
+			if inFlight.Load() >= 2 && time.Now().UnixMilli()-lastAckAt.Load() < 350 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(12 * time.Millisecond):
+					continue
+				}
+			}
+
 			settingsMu.RLock()
 			curFPS, curQuality, curScale := fps, quality, scale
 			settingsMu.RUnlock()
 
 			start := time.Now()
+			needFull := forceFrame.Swap(false)
+			if needFull {
+				enc.Reset()
+			}
+
 			img, capErr := s.capturer.Capture()
 			if capErr == nil && img != nil {
-				fw, fh, jpg, encErr := capture.EncodeJPEG(img, curScale, curQuality)
-				periodicRefresh := time.Since(lastSentAt) >= 2*time.Second
-				if encErr == nil && (forceFrame.Swap(false) || periodicRefresh || !bytes.Equal(jpg, lastFrame)) {
-					lastFrame = jpg
-					lastSentAt = time.Now()
-					frame := protocol.EncodeJPEGFrame(fw, fh, jpg)
+				changed, isFull, fw, fh, fullJPG, tiles, encErr := enc.Encode(img, curScale, curQuality, needFull)
+				if encErr == nil && changed {
+					var frame []byte
+					if isFull {
+						frame = protocol.EncodeJPEGFrame(fw, fh, fullJPG)
+					} else {
+						pt := make([]protocol.TileFrame, len(tiles))
+						for i, t := range tiles {
+							pt[i] = protocol.TileFrame{X: t.X, Y: t.Y, W: t.W, H: t.H, JPEG: t.JPEG}
+						}
+						frame = protocol.EncodeTilesFrame(fw, fh, pt)
+					}
+					inFlight.Add(1)
 					writeMu.Lock()
 					_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 					writeErr := conn.WriteMessage(websocket.BinaryMessage, frame)
@@ -442,6 +466,14 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 						_ = conn.Close()
 						return
 					}
+				}
+			} else if capErr != nil && !errors.Is(capErr, capture.ErrNoChange) {
+				// Transient capture error: brief pause before retry
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(40 * time.Millisecond):
+					continue
 				}
 			}
 
@@ -466,6 +498,11 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 		switch msg.Type {
 		case "ping":
 			writeJSONMsg(protocol.Message{Type: "pong", Timestamp: msg.Timestamp})
+		case "frame_ack":
+			if cur := inFlight.Add(-1); cur < 0 {
+				inFlight.Store(0)
+			}
+			lastAckAt.Store(time.Now().UnixMilli())
 		case "mouse_move":
 			_ = s.inputCtrl.MoveMouse(msg.X, msg.Y)
 		case "mouse_down":

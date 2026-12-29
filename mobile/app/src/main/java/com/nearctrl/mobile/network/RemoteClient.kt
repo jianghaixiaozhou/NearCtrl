@@ -3,6 +3,7 @@ package com.nearctrl.mobile.network
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
@@ -50,6 +51,7 @@ class RemoteClient(private val scope: CoroutineScope) {
     val remoteClipboard: StateFlow<String?> = _remoteClipboard.asStateFlow()
 
     private var webSocket: WebSocket? = null
+    private var backingBitmap: Bitmap? = null
     private var pingJob: Job? = null
 
     fun connect(hostAddress: String, rawDeviceId: String, code: String) {
@@ -68,10 +70,33 @@ class RemoteClient(private val scope: CoroutineScope) {
             }
 
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                val decoded = AuthCrypto.decodeJpegFrame(bytes.toByteArray()) ?: return
-                val bmp = BitmapFactory.decodeByteArray(decoded.jpegBytes, 0, decoded.jpegBytes.size)
-                if (bmp != null) {
-                    _frame.value = bmp
+                val raw = bytes.toByteArray()
+                if (raw.isEmpty()) return
+                when (raw[0]) {
+                    AuthCrypto.FRAME_TYPE_JPEG -> {
+                        val decoded = AuthCrypto.decodeJpegFrame(raw) ?: return
+                        val bmp = BitmapFactory.decodeByteArray(decoded.jpegBytes, 0, decoded.jpegBytes.size) ?: return
+                        val mutable = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                        backingBitmap = mutable
+                        _frame.value = bmp
+                        ws.send("{\"type\":\"frame_ack\"}")
+                    }
+                    AuthCrypto.FRAME_TYPE_TILES -> {
+                        val decoded = AuthCrypto.decodeTilesFrame(raw) ?: return
+                        var base = backingBitmap
+                        if (base == null || base.width != decoded.width || base.height != decoded.height) {
+                            base = Bitmap.createBitmap(decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
+                            backingBitmap = base
+                        }
+                        val canvas = Canvas(base)
+                        for (t in decoded.tiles) {
+                            val tileBmp = BitmapFactory.decodeByteArray(t.jpegBytes, 0, t.jpegBytes.size) ?: continue
+                            canvas.drawBitmap(tileBmp, t.x.toFloat(), t.y.toFloat(), null)
+                            tileBmp.recycle()
+                        }
+                        _frame.value = base.copy(Bitmap.Config.ARGB_8888, false)
+                        ws.send("{\"type\":\"frame_ack\"}")
+                    }
                 }
             }
 
@@ -93,6 +118,7 @@ class RemoteClient(private val scope: CoroutineScope) {
         stopPing()
         webSocket?.close(1000, "user_disconnect")
         webSocket = null
+        backingBitmap = null
         _frame.value = null
         _notice.value = null
         _state.value = ConnectionState.Idle
