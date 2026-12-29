@@ -3,6 +3,7 @@ package com.nearctrl.mobile
 import com.nearctrl.mobile.protocol.AuthCrypto
 import com.nearctrl.mobile.protocol.RecentDevice
 import com.nearctrl.mobile.protocol.RecentDeviceHelper
+import com.nearctrl.mobile.update.VersionCompare
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -65,5 +66,13 @@ class AuthCryptoTest {
         val afterRemove = RecentDeviceHelper.remove(list, "111222333")
         assertEquals(1, afterRemove.size)
         assertEquals("444555666", afterRemove[0].id)
+    }
+
+    @Test
+    fun versionCompareDetectsNewerReleases() {
+        assertTrue(VersionCompare.isNewer("1.1.0", "1.2.0"))
+        assertTrue(VersionCompare.isNewer("v1.2.0", "v1.2.1"))
+        assertFalse(VersionCompare.isNewer("1.2.0", "1.2.0"))
+        assertFalse(VersionCompare.isNewer("1.3.0", "1.2.9"))
     }
 }

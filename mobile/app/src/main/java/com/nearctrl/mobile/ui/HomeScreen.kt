@@ -1,5 +1,6 @@
 package com.nearctrl.mobile.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -27,6 +28,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -38,12 +40,19 @@ import com.nearctrl.mobile.protocol.ConnectionState
 import com.nearctrl.mobile.protocol.LanPeer
 import com.nearctrl.mobile.protocol.RecentDevice
 import com.nearctrl.mobile.protocol.RecentDeviceHelper
+import com.nearctrl.mobile.update.UpdateInfo
 
 @Composable
 fun HomeScreen(
+    appVersion: String,
+    updateInfo: UpdateInfo?,
+    updateStatus: String?,
+    updateProgress: Int?,
     recentDevices: List<RecentDevice>,
     peers: List<LanPeer>,
     connectionState: ConnectionState,
+    onCheckUpdate: () -> Unit,
+    onApplyUpdate: (String) -> Unit,
     onConnect: (hostAddr: String, deviceId: String, code: String) -> Unit,
     onRemoveRecent: (deviceId: String) -> Unit
 ) {
@@ -66,20 +75,67 @@ fun HomeScreen(
                 .padding(horizontal = 24.dp, vertical = 20.dp)
         ) {
             item {
-                Text(
-                    text = "NearCtrl",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "局域网 / Tailscale 免账号远程控制",
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "NearCtrl",
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        Text(
+                            text = "v$appVersion · 局域网 / Tailscale 免账号远控",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(onClick = onCheckUpdate) {
+                        Text("检查更新", fontSize = 13.sp)
+                    }
+                }
 
-                Spacer(modifier = Modifier.height(22.dp))
+                if (updateInfo?.hasUpdate == true && !updateInfo.downloadUrl.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFFEFF6FF), RoundedCornerShape(6.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (updateProgress != null) {
+                                "正在下载 v${updateInfo.latestVersion} ($updateProgress%)…"
+                            } else {
+                                "发现新版本 v${updateInfo.latestVersion}"
+                            },
+                            fontSize = 13.sp,
+                            color = Color(0xFF0F172A),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = { onApplyUpdate(updateInfo.downloadUrl) },
+                            enabled = updateProgress == null,
+                            shape = RoundedCornerShape(4.dp)
+                        ) {
+                            Text(if (updateProgress != null) "下载中" else "立即升级", fontSize = 13.sp)
+                        }
+                    }
+                } else if (updateStatus != null) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = updateStatus,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
 
                 OutlinedTextField(
                     value = deviceId,

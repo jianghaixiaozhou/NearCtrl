@@ -12,7 +12,7 @@ const (
 
 var ErrInvalidFrame = errors.New("invalid binary frame")
 
-// Control & handshake JSON messages exchanged over /ws/remote.
+// Control, handshake, clipboard, and file transfer JSON messages over /ws/remote.
 type Message struct {
 	Type       string   `json:"type"`
 	Nonce      string   `json:"nonce,omitempty"`
@@ -36,11 +36,18 @@ type Message struct {
 	Shift      bool     `json:"shift,omitempty"`
 	Meta       bool     `json:"meta,omitempty"`
 	Text       string   `json:"text,omitempty"`
+	AutoPaste  bool     `json:"auto_paste,omitempty"`
 	Keys       []string `json:"keys,omitempty"`
 	FPS        int      `json:"fps,omitempty"`
 	Quality    int      `json:"quality,omitempty"`
 	Scale      float64  `json:"scale,omitempty"`
 	Timestamp  int64    `json:"ts,omitempty"`
+	TransferID string   `json:"transfer_id,omitempty"`
+	FileName   string   `json:"file_name,omitempty"`
+	FileSize   int64    `json:"file_size,omitempty"`
+	Data       string   `json:"data,omitempty"`
+	SavedPath  string   `json:"saved_path,omitempty"`
+	OK         bool     `json:"ok,omitempty"`
 }
 
 // EncodeJPEGFrame packs [0x01][uint16 width][uint16 height][jpeg bytes].

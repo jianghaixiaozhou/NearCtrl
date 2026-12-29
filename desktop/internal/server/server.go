@@ -15,38 +15,56 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/auth"
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/capture"
+	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/clipboard"
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/config"
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/discovery"
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/input"
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/protocol"
+	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/transfer"
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/ui"
+	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/updater"
 )
 
-const AppVersion = "1.1.0"
+const AppVersion = "1.2.0"
 
 type Server struct {
-	cfgPath   string
-	cfg       *config.Config
-	authMgr   *auth.Manager
-	discovery *discovery.Service
-	capturer  capture.Capturer
-	inputCtrl input.Controller
-	upgrader  websocket.Upgrader
-	mu        sync.Mutex
+	cfgPath    string
+	cfg        *config.Config
+	authMgr    *auth.Manager
+	discovery  *discovery.Service
+	capturer   capture.Capturer
+	inputCtrl  input.Controller
+	clipboard  clipboard.Manager
+	updater    *updater.Updater
+	receiveDir string
+	onQuit     func()
+	upgrader   websocket.Upgrader
+	mu         sync.Mutex
 }
 
 func New(cfgPath string, cfg *config.Config, authMgr *auth.Manager, disc *discovery.Service, cap capture.Capturer, inp input.Controller) *Server {
 	return &Server{
-		cfgPath:   cfgPath,
-		cfg:       cfg,
-		authMgr:   authMgr,
-		discovery: disc,
-		capturer:  cap,
-		inputCtrl: inp,
+		cfgPath:    cfgPath,
+		cfg:        cfg,
+		authMgr:    authMgr,
+		discovery:  disc,
+		capturer:   cap,
+		inputCtrl:  inp,
+		clipboard:  clipboard.New(),
+		updater:    updater.New(updater.DefaultRepo, AppVersion),
+		receiveDir: transfer.DefaultReceiveDir(),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
 	}
+}
+
+func (s *Server) SetReceiveDir(dir string) {
+	s.receiveDir = dir
+}
+
+func (s *Server) SetOnQuit(fn func()) {
+	s.onQuit = fn
 }
 
 func (s *Server) Handler() http.Handler {
@@ -64,6 +82,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/local/temp/policy", s.loopbackOnly(s.handleTempPolicy))
 	mux.HandleFunc("/api/local/permanent", s.loopbackOnly(s.handleSetPermanent))
 	mux.HandleFunc("/api/local/permanent/toggle", s.loopbackOnly(s.handleTogglePermanent))
+	mux.HandleFunc("/api/local/update/check", s.loopbackOnly(s.handleUpdateCheck))
+	mux.HandleFunc("/api/local/update/apply", s.loopbackOnly(s.handleUpdateApply))
 
 	// Embedded UI served on loopback
 	sub, _ := fs.Sub(ui.Files, "static")
@@ -108,6 +128,7 @@ func (s *Server) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
 		"has_permanent_code": s.authMgr.HasPermanentCode(),
 		"permanent_enabled":  s.authMgr.PermanentEnabled(),
 		"local_ips":          discovery.LocalIPv4s(),
+		"receive_dir":        s.receiveDir,
 		"version":            AppVersion,
 	})
 }
@@ -231,6 +252,52 @@ func (s *Server) handleTogglePermanent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	res, err := s.updater.Check(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		DownloadURL string `json:"download_url"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	dlURL := strings.TrimSpace(req.DownloadURL)
+	if dlURL == "" {
+		res, err := s.updater.Check(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		if !res.HasUpdate || res.DownloadURL == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": "当前已是最新版本"})
+			return
+		}
+		dlURL = res.DownloadURL
+	}
+
+	if _, err := s.updater.DownloadAndStage(r.Context(), dlURL); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "新版本已下载，正在自动替换并重启…"})
+	if s.onQuit != nil {
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			s.onQuit()
+		}()
+	}
+}
+
 func (s *Server) persistConfig() {
 	if s.cfgPath == "" {
 		return
@@ -302,11 +369,21 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
+	receiver := transfer.NewReceiver(s.receiveDir)
+	defer receiver.AbortAll()
+
 	var writeMu sync.Mutex
 	var settingsMu sync.RWMutex
 	fps := 20
 	quality := 70
 	scale := 0.8
+
+	writeJSONMsg := func(m protocol.Message) {
+		writeMu.Lock()
+		_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		_ = conn.WriteJSON(m)
+		writeMu.Unlock()
+	}
 
 	// Screen streaming goroutine
 	go func() {
@@ -351,7 +428,7 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Control input loop
+	// Control, clipboard, and file transfer loop
 	for {
 		var msg protocol.Message
 		if err := conn.ReadJSON(&msg); err != nil {
@@ -360,9 +437,7 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 		}
 		switch msg.Type {
 		case "ping":
-			writeMu.Lock()
-			_ = conn.WriteJSON(protocol.Message{Type: "pong", Timestamp: msg.Timestamp})
-			writeMu.Unlock()
+			writeJSONMsg(protocol.Message{Type: "pong", Timestamp: msg.Timestamp})
 		case "mouse_move":
 			_ = s.inputCtrl.MoveMouse(msg.X, msg.Y)
 		case "mouse_down":
@@ -379,6 +454,60 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 			_ = s.inputCtrl.TypeText(msg.Text)
 		case "shortcut":
 			_ = s.inputCtrl.Shortcut(msg.Keys)
+		case "clipboard_set":
+			if err := s.clipboard.SetText(msg.Text); err != nil {
+				writeJSONMsg(protocol.Message{Type: "clipboard_ack", OK: false, Error: err.Error()})
+			} else {
+				if msg.AutoPaste {
+					_ = s.inputCtrl.Shortcut([]string{"ctrl", "v"})
+				}
+				writeJSONMsg(protocol.Message{Type: "clipboard_ack", OK: true})
+			}
+		case "clipboard_get":
+			text, err := s.clipboard.GetText()
+			if err != nil {
+				writeJSONMsg(protocol.Message{Type: "clipboard_data", OK: false, Error: err.Error()})
+			} else {
+				writeJSONMsg(protocol.Message{Type: "clipboard_data", OK: true, Text: text})
+			}
+		case "file_start":
+			if err := receiver.Start(msg.TransferID, msg.FileName, msg.FileSize); err != nil {
+				writeJSONMsg(protocol.Message{
+					Type:       "file_ack",
+					TransferID: msg.TransferID,
+					FileName:   msg.FileName,
+					OK:         false,
+					Error:      err.Error(),
+				})
+			}
+		case "file_chunk":
+			if err := receiver.WriteChunk(msg.TransferID, msg.Data); err != nil {
+				writeJSONMsg(protocol.Message{
+					Type:       "file_ack",
+					TransferID: msg.TransferID,
+					OK:         false,
+					Error:      err.Error(),
+				})
+			}
+		case "file_end":
+			savedPath, err := receiver.Finish(msg.TransferID)
+			if err != nil {
+				writeJSONMsg(protocol.Message{
+					Type:       "file_ack",
+					TransferID: msg.TransferID,
+					FileName:   msg.FileName,
+					OK:         false,
+					Error:      err.Error(),
+				})
+			} else {
+				writeJSONMsg(protocol.Message{
+					Type:       "file_ack",
+					TransferID: msg.TransferID,
+					FileName:   msg.FileName,
+					SavedPath:  savedPath,
+					OK:         true,
+				})
+			}
 		case "settings":
 			settingsMu.Lock()
 			if msg.FPS >= 5 && msg.FPS <= 30 {

@@ -60,6 +60,7 @@ func main() {
 	}
 
 	srv := server.New(cfgPath, cfg, authMgr, disc, capture.New(), input.New())
+	srv.SetOnQuit(stop)
 	httpSrv := &http.Server{
 		Addr:    fmt.Sprintf(":%d", cfg.ServicePort),
 		Handler: srv.Handler(),
@@ -89,7 +90,7 @@ func main() {
 	}
 
 	tray.Run(ctx, tray.Callbacks{
-		Tooltip: fmt.Sprintf("NearCtrl - ID: %s", auth.FormatDeviceID(authMgr.DeviceID())),
+		Tooltip: fmt.Sprintf("NearCtrl v%s - ID: %s", server.AppVersion, auth.FormatDeviceID(authMgr.DeviceID())),
 		OnOpen:  openApp,
 		OnRefreshTemp: func() {
 			_, _ = authMgr.RefreshTempCode()
@@ -102,8 +103,6 @@ func main() {
 	_ = httpSrv.Shutdown(shutdownCtx)
 }
 
-// openStandaloneWindow launches the local UI in a frameless standalone app window
-// using Edge/Chrome --app mode when available, falling back to the default browser.
 func openStandaloneWindow(url, profileDir string) {
 	switch runtime.GOOS {
 	case "windows":

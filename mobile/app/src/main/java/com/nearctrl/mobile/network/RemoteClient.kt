@@ -1,8 +1,12 @@
 package com.nearctrl.mobile.network
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
+import android.util.Base64
 import com.nearctrl.mobile.protocol.AuthCrypto
 import com.nearctrl.mobile.protocol.ConnectionState
 import com.nearctrl.mobile.protocol.QualityPreset
@@ -23,6 +27,7 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 class RemoteClient(private val scope: CoroutineScope) {
@@ -36,6 +41,12 @@ class RemoteClient(private val scope: CoroutineScope) {
 
     private val _frame = MutableStateFlow<Bitmap?>(null)
     val frame: StateFlow<Bitmap?> = _frame.asStateFlow()
+
+    private val _notice = MutableStateFlow<String?>(null)
+    val notice: StateFlow<String?> = _notice.asStateFlow()
+
+    private val _remoteClipboard = MutableStateFlow<String?>(null)
+    val remoteClipboard: StateFlow<String?> = _remoteClipboard.asStateFlow()
 
     private var webSocket: WebSocket? = null
     private var pingJob: Job? = null
@@ -82,7 +93,16 @@ class RemoteClient(private val scope: CoroutineScope) {
         webSocket?.close(1000, "user_disconnect")
         webSocket = null
         _frame.value = null
+        _notice.value = null
         _state.value = ConnectionState.Idle
+    }
+
+    fun clearNotice() {
+        _notice.value = null
+    }
+
+    fun consumeRemoteClipboard() {
+        _remoteClipboard.value = null
     }
 
     fun sendMouseMove(normX: Float, normY: Float) {
@@ -144,6 +164,70 @@ class RemoteClient(private val scope: CoroutineScope) {
         })
     }
 
+    fun sendClipboard(text: String, autoPaste: Boolean = true) {
+        if (text.isEmpty()) {
+            _notice.value = "手机剪贴板为空"
+            return
+        }
+        sendJson(JSONObject().apply {
+            put("type", "clipboard_set")
+            put("text", text)
+            put("auto_paste", autoPaste)
+        })
+    }
+
+    fun requestClipboard() {
+        sendJson(JSONObject().apply {
+            put("type", "clipboard_get")
+        })
+    }
+
+    fun sendFile(context: Context, uri: Uri) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                val (fileName, fileSize) = queryFileMeta(context, uri)
+                val transferId = "m_${UUID.randomUUID().toString().take(8)}"
+                _notice.value = "正在发送 $fileName (0%)…"
+                sendJson(JSONObject().apply {
+                    put("type", "file_start")
+                    put("transfer_id", transferId)
+                    put("file_name", fileName)
+                    put("file_size", fileSize)
+                })
+
+                val stream = context.contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("无法读取所选文件")
+                stream.use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    var sent = 0L
+                    while (isActive) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        val chunkB64 = Base64.encodeToString(buf, 0, read, Base64.NO_WRAP)
+                        sendJson(JSONObject().apply {
+                            put("type", "file_chunk")
+                            put("transfer_id", transferId)
+                            put("data", chunkB64)
+                        })
+                        sent += read
+                        if (fileSize > 0L) {
+                            val pct = ((sent * 100L) / fileSize).toInt().coerceIn(0, 100)
+                            _notice.value = "正在发送 $fileName ($pct%)…"
+                        }
+                        delay(4L)
+                    }
+                }
+                sendJson(JSONObject().apply {
+                    put("type", "file_end")
+                    put("transfer_id", transferId)
+                    put("file_name", fileName)
+                })
+            } catch (e: Exception) {
+                _notice.value = "文件发送失败：${e.message}"
+            }
+        }
+    }
+
     fun sendQuality(preset: QualityPreset) {
         sendJson(JSONObject().apply {
             put("type", "settings")
@@ -151,6 +235,20 @@ class RemoteClient(private val scope: CoroutineScope) {
             put("quality", preset.quality)
             put("scale", preset.scale)
         })
+    }
+
+    private fun queryFileMeta(context: Context, uri: Uri): Pair<String, Long> {
+        var name = "mobile-file"
+        var size = 0L
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (nameIdx >= 0) name = cursor.getString(nameIdx) ?: name
+                if (sizeIdx >= 0) size = cursor.getLong(sizeIdx)
+            }
+        }
+        return name to size
     }
 
     private fun handleTextMessage(ws: WebSocket, hostAddr: String, targetId: String, code: String, text: String) {
@@ -188,6 +286,29 @@ class RemoteClient(private val scope: CoroutineScope) {
                         if (cur is ConnectionState.Connected) {
                             _state.value = cur.copy(latencyMs = (System.currentTimeMillis() - ts).coerceAtLeast(0L))
                         }
+                    }
+                }
+                "clipboard_ack" -> {
+                    _notice.value = if (msg.optBoolean("ok", false)) {
+                        "已将剪贴板内容粘贴到电脑"
+                    } else {
+                        "剪贴板同步失败：${msg.optString("error")}"
+                    }
+                }
+                "clipboard_data" -> {
+                    val clip = msg.optString("text", "")
+                    if (msg.optBoolean("ok", false) && clip.isNotEmpty()) {
+                        _remoteClipboard.value = clip
+                        _notice.value = "已复制电脑剪贴板到手机"
+                    } else {
+                        _notice.value = "电脑剪贴板为空"
+                    }
+                }
+                "file_ack" -> {
+                    _notice.value = if (msg.optBoolean("ok", false)) {
+                        "文件已保存到电脑：${msg.optString("saved_path")}"
+                    } else {
+                        "文件传输失败：${msg.optString("error")}"
                     }
                 }
             }

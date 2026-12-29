@@ -49,12 +49,13 @@ const (
 	nifIcon       = 0x00000002
 	nifTip        = 0x00000004
 
-	mfString      = 0x00000000
-	mfSeparator   = 0x00000800
+	mfString       = 0x00000000
+	mfSeparator    = 0x00000800
 	tpmBottomAlign = 0x0020
-	tpmLeftAlign  = 0x0000
+	tpmLeftAlign   = 0x0000
 
 	idiApplication = 32512
+	embeddedIconID = 1
 
 	menuOpen        = 1001
 	menuRefreshTemp = 1002
@@ -179,7 +180,12 @@ func runPlatform(ctx context.Context, cb Callbacks) {
 		return
 	}
 
-	hIcon, _, _ := procLoadIconW.Call(0, idiApplication)
+	// Prefer the custom NearCtrl icon embedded in the executable resource
+	hIcon, _, _ := procLoadIconW.Call(hInst, embeddedIconID)
+	if hIcon == 0 {
+		hIcon, _, _ = procLoadIconW.Call(0, idiApplication)
+	}
+
 	nid := notifyIconDataW{
 		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
 		hWnd:             hwnd,

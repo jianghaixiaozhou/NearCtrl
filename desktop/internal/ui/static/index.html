@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2714%27 fill=%27%230F62FE%27/%3E%3Crect x=%2712%27 y=%2715%27 width=%2732%27 height=%2724%27 rx=%273%27 fill=%27none%27 stroke=%27%23fff%27 stroke-width=%274%27/%3E%3Cpath d=%27M28 39v6M20 45h16%27 stroke=%27%23fff%27 stroke-width=%274%27 stroke-linecap=%27round%27/%3E%3Crect x=%2737%27 y=%2728%27 width=%2716%27 height=%2724%27 rx=%273%27 fill=%27%230F62FE%27 stroke=%27%23fff%27 stroke-width=%274%27/%3E%3Cpath d=%27M42 47h6%27 stroke=%27%23fff%27 stroke-width=%273%27 stroke-linecap=%27round%27/%3E%3C/svg%3E" />
   <title>NearCtrl — 局域网远程控制</title>
   <style>
     :root {
@@ -44,6 +45,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 12px;
       background: var(--bg);
     }
 
@@ -64,11 +66,31 @@
       display: inline-block;
     }
 
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
     .host-meta {
       font-size: 13px;
       color: var(--muted);
       font-family: var(--font-mono);
     }
+
+    .update-bar {
+      display: none;
+      padding: 10px 28px;
+      background: #eff6ff;
+      border-bottom: 1px solid #bfdbfe;
+      color: var(--text);
+      font-size: 13px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .update-bar.active { display: flex; }
 
     main {
       flex: 1;
@@ -231,10 +253,20 @@
     }
     .btn-text:hover { color: var(--danger); }
 
+    .btn-dark {
+      height: 32px;
+      padding: 0 12px;
+      font-size: 13px;
+      background: #1f2937;
+      border: 1px solid #374151;
+      color: #f8fafc;
+    }
+    .btn-dark:hover { background: #374151; }
+
     .btn-danger {
       background: var(--danger);
       color: #ffffff;
-      height: 34px;
+      height: 32px;
       padding: 0 14px;
       font-size: 13px;
     }
@@ -325,21 +357,24 @@
     .viewer.active { display: flex; }
 
     .viewer-bar {
-      height: 48px;
-      padding: 0 18px;
+      min-height: 48px;
+      padding: 6px 16px;
       background: #111827;
       border-bottom: 1px solid #1f2937;
       color: #f8fafc;
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
       font-size: 13px;
     }
 
     .viewer-controls {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
     }
 
     .viewer-bar select {
@@ -351,6 +386,16 @@
       padding: 0 8px;
       font-size: 13px;
     }
+
+    .viewer-notice {
+      display: none;
+      padding: 6px 16px;
+      background: #1e293b;
+      color: #93c5fd;
+      font-size: 13px;
+    }
+
+    .viewer-notice.active { display: block; }
 
     .viewer-stage {
       flex: 1;
@@ -376,9 +421,18 @@
       <div class="brand">
         <span class="status-dot"></span>
         <span>NearCtrl</span>
+        <span id="versionText" style="font-size:13px;font-weight:400;color:var(--muted);">v1.2.0</span>
       </div>
-      <div class="host-meta" id="hostMeta">托盘常驻就绪</div>
+      <div class="header-right">
+        <div class="host-meta" id="hostMeta">托盘常驻就绪</div>
+        <button class="btn-ghost" id="checkUpdateBtn">检查更新</button>
+      </div>
     </header>
+
+    <div class="update-bar" id="updateBar">
+      <span id="updateText">发现新版本</span>
+      <button class="btn-primary" style="height:32px;font-size:13px;padding:0 14px;" id="applyUpdateBtn">立即升级并重启</button>
+    </div>
 
     <main>
       <section>
@@ -470,6 +524,10 @@
       <div id="viewerTitle">远程连接中…</div>
       <div class="viewer-controls">
         <span id="latencyText">-- ms</span>
+        <input type="file" id="filePicker" style="display:none;" multiple />
+        <button class="btn-dark" id="sendFileBtn">传文件</button>
+        <button class="btn-dark" id="pasteClipBtn">粘贴本机剪贴板</button>
+        <button class="btn-dark" id="fetchClipBtn">复制远端剪贴板</button>
         <select id="qualitySelect">
           <option value="low">流畅 (50%)</option>
           <option value="med" selected>均衡 (70%)</option>
@@ -478,6 +536,7 @@
         <button class="btn-danger" id="disconnectBtn">断开连接</button>
       </div>
     </div>
+    <div class="viewer-notice" id="viewerNotice"></div>
     <div class="viewer-stage" id="viewerStage" tabindex="0">
       <canvas id="remoteCanvas"></canvas>
     </div>
@@ -490,6 +549,8 @@
       recent: [],
       ws: null,
       pingTimer: null,
+      updateInfo: null,
+      noticeTimer: null,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -498,6 +559,16 @@
       const el = $('statusMsg');
       el.textContent = text;
       el.className = ok ? 'msg-bar ok' : 'msg-bar';
+    }
+
+    function showViewerNotice(text, timeoutMs = 4000) {
+      const el = $('viewerNotice');
+      el.textContent = text;
+      el.classList.add('active');
+      if (state.noticeTimer) clearTimeout(state.noticeTimer);
+      if (timeoutMs > 0) {
+        state.noticeTimer = setTimeout(() => el.classList.remove('active'), timeoutMs);
+      }
     }
 
     function normalizeId(raw) {
@@ -597,11 +668,60 @@
       return hmacSha256Hex(derivedKey, nonce);
     }
 
+    function bytesToBase64(bytes) {
+      let binary = '';
+      const step = 0x8000;
+      for (let i = 0; i < bytes.length; i += step) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+      }
+      return btoa(binary);
+    }
+
+    async function checkUpdate(silent = false) {
+      if (!silent) setMsg('正在检查 GitHub 最新版本…', true);
+      try {
+        const res = await fetch('/api/local/update/check');
+        if (!res.ok) throw new Error('检查失败');
+        const info = await res.json();
+        state.updateInfo = info;
+        if (info.has_update) {
+          $('updateText').textContent = `发现新版本 v${info.latest_version}（当前 v${info.current_version}）`;
+          $('updateBar').classList.add('active');
+          if (!silent) setMsg(`发现新版本 v${info.latest_version}，可点击顶部立即升级`, true);
+        } else if (!silent) {
+          setMsg(`当前 v${info.current_version} 已是最新版本`, true);
+        }
+      } catch (e) {
+        if (!silent) setMsg('检查更新失败，请确认可访问 GitHub');
+      }
+    }
+
+    $('checkUpdateBtn').addEventListener('click', () => checkUpdate(false));
+    $('applyUpdateBtn').addEventListener('click', async () => {
+      if (!state.updateInfo || !state.updateInfo.download_url) return;
+      $('applyUpdateBtn').disabled = true;
+      $('applyUpdateBtn').textContent = '正在下载升级…';
+      try {
+        const res = await fetch('/api/local/update/apply', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ download_url: state.updateInfo.download_url }),
+        });
+        if (!res.ok) throw new Error(await res.text());
+        $('updateText').textContent = '新版本下载完成，正在自动替换并重启 NearCtrl…';
+      } catch (e) {
+        $('applyUpdateBtn').disabled = false;
+        $('applyUpdateBtn').textContent = '立即升级并重启';
+        setMsg(`升级失败：${e.message}`);
+      }
+    });
+
     async function loadSelf() {
       const res = await fetch('/api/local/status');
       if (!res.ok) return;
       const data = await res.json();
       state.self = data;
+      $('versionText').textContent = `v${data.version}`;
       $('selfId').textContent = formatId(data.device_id);
       $('tempCode').textContent = data.temp_code;
       $('tempEnabledToggle').checked = data.temp_enabled;
@@ -700,7 +820,6 @@
       navigator.clipboard?.writeText(formatId(state.self.device_id));
       setMsg('已复制本机设备 ID', true);
     });
-
     $('selfId').addEventListener('click', () => $('copyIdBtn').click());
 
     $('refreshTempBtn').addEventListener('click', async () => {
@@ -749,9 +868,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: $('permEnabledToggle').checked }),
       });
-      if (!res.ok) {
-        setMsg('请先设置至少 6 位长期验证码');
-      }
+      if (!res.ok) setMsg('请先设置至少 6 位长期验证码');
       await loadSelf();
     });
 
@@ -794,7 +911,7 @@
       const canvas = $('remoteCanvas');
       const ctx = canvas.getContext('2d');
 
-      ws.onmessage = (ev) => {
+      ws.onmessage = async (ev) => {
         if (typeof ev.data === 'string') {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'challenge') {
@@ -821,6 +938,23 @@
             closeRemote();
           } else if (msg.type === 'pong' && msg.ts) {
             $('latencyText').textContent = `${Date.now() - msg.ts} ms`;
+          } else if (msg.type === 'clipboard_ack') {
+            showViewerNotice(msg.ok ? '已将剪贴板内容粘贴到远端电脑' : `剪贴板同步失败：${msg.error}`);
+          } else if (msg.type === 'clipboard_data') {
+            if (msg.ok && msg.text) {
+              try {
+                await navigator.clipboard.writeText(msg.text);
+                showViewerNotice('已复制远端电脑剪贴板到本机');
+              } catch {
+                showViewerNotice(`远端剪贴板：${msg.text.slice(0, 60)}`);
+              }
+            } else {
+              showViewerNotice('远端电脑剪贴板为空');
+            }
+          } else if (msg.type === 'file_ack') {
+            showViewerNotice(msg.ok
+              ? `文件已传至远端：${msg.saved_path}`
+              : `文件传输失败：${msg.error}`, 6000);
           }
           return;
         }
@@ -868,6 +1002,78 @@
       }
       $('viewer').classList.remove('active');
     }
+
+    async function sendFile(file) {
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+      const transferId = `tx_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const chunkSize = 64 * 1024;
+      showViewerNotice(`正在发送 ${file.name} (0%)…`, 0);
+      state.ws.send(JSON.stringify({
+        type: 'file_start',
+        transfer_id: transferId,
+        file_name: file.name,
+        file_size: file.size,
+      }));
+      let offset = 0;
+      while (offset < file.size) {
+        if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+        const slice = file.slice(offset, offset + chunkSize);
+        const buf = new Uint8Array(await slice.arrayBuffer());
+        state.ws.send(JSON.stringify({
+          type: 'file_chunk',
+          transfer_id: transferId,
+          data: bytesToBase64(buf),
+        }));
+        offset += buf.length;
+        const pct = Math.min(100, Math.round((offset / Math.max(1, file.size)) * 100));
+        showViewerNotice(`正在发送 ${file.name} (${pct}%)…`, 0);
+        await new Promise(r => setTimeout(r, 4));
+      }
+      state.ws.send(JSON.stringify({
+        type: 'file_end',
+        transfer_id: transferId,
+        file_name: file.name,
+      }));
+    }
+
+    $('sendFileBtn').addEventListener('click', () => $('filePicker').click());
+    $('filePicker').addEventListener('change', async (e) => {
+      for (const f of e.target.files) {
+        await sendFile(f);
+      }
+      e.target.value = '';
+    });
+
+    $('viewerStage').addEventListener('dragover', e => e.preventDefault());
+    $('viewerStage').addEventListener('drop', async (e) => {
+      e.preventDefault();
+      if (!e.dataTransfer || !e.dataTransfer.files) return;
+      for (const f of e.dataTransfer.files) {
+        await sendFile(f);
+      }
+    });
+
+    $('pasteClipBtn').addEventListener('click', async () => {
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+      try {
+        const text = await navigator.clipboard.readText();
+        if (!text) {
+          showViewerNotice('本机剪贴板为空');
+          return;
+        }
+        state.ws.send(JSON.stringify({ type: 'clipboard_set', text, auto_paste: true }));
+      } catch {
+        const manual = prompt('请输入要粘贴到远端电脑的文本：');
+        if (manual) {
+          state.ws.send(JSON.stringify({ type: 'clipboard_set', text: manual, auto_paste: true }));
+        }
+      }
+    });
+
+    $('fetchClipBtn').addEventListener('click', () => {
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+      state.ws.send(JSON.stringify({ type: 'clipboard_get' }));
+    });
 
     $('disconnectBtn').addEventListener('click', closeRemote);
 
@@ -930,6 +1136,7 @@
     loadSelf();
     loadRecent();
     loadPeers();
+    checkUpdate(true);
     setInterval(loadPeers, 3000);
   </script>
 </body>

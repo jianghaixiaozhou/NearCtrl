@@ -44,12 +44,16 @@ import com.nearctrl.mobile.protocol.QualityPreset
 fun RemoteScreen(
     connected: ConnectionState.Connected,
     frame: Bitmap?,
+    notice: String?,
     onMouseMove: (Float, Float) -> Unit,
     onMouseClick: (String, Float, Float) -> Unit,
     onMouseWheel: (Int, Int) -> Unit,
     onSendText: (String) -> Unit,
     onSendKey: (String) -> Unit,
     onSendShortcut: (List<String>) -> Unit,
+    onPastePhoneClipboard: () -> Unit,
+    onFetchRemoteClipboard: () -> Unit,
+    onPickFileToSend: () -> Unit,
     onQualityChange: (QualityPreset) -> Unit,
     onDisconnect: () -> Unit
 ) {
@@ -65,7 +69,6 @@ fun RemoteScreen(
             .fillMaxSize()
             .background(Color(0xFF0B1120))
     ) {
-        // Minimal top status bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -96,7 +99,18 @@ fun RemoteScreen(
             }
         }
 
-        // Remote desktop viewport
+        if (notice != null) {
+            Text(
+                text = notice,
+                color = Color(0xFF93C5FD),
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF1E293B))
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+            )
+        }
+
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -157,7 +171,6 @@ fun RemoteScreen(
             }
         }
 
-        // Optional inline text input bar
         if (showKeyboardBar) {
             Row(
                 modifier = Modifier
@@ -192,7 +205,6 @@ fun RemoteScreen(
             }
         }
 
-        // Compact shortcut toolbar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -203,6 +215,15 @@ fun RemoteScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
+            TextButton(onClick = onPickFileToSend) {
+                Text("传文件", color = Color(0xFF93C5FD), fontSize = 13.sp)
+            }
+            TextButton(onClick = onPastePhoneClipboard) {
+                Text("粘贴剪贴板", color = Color(0xFF93C5FD), fontSize = 13.sp)
+            }
+            TextButton(onClick = onFetchRemoteClipboard) {
+                Text("取电脑剪贴板", color = Color(0xFF93C5FD), fontSize = 13.sp)
+            }
             TextButton(onClick = { showKeyboardBar = !showKeyboardBar }) {
                 Text(if (showKeyboardBar) "收起输入" else "键盘", color = Color.White, fontSize = 13.sp)
             }
