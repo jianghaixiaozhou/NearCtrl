@@ -113,21 +113,27 @@ class RemoteClient(private val scope: CoroutineScope) {
         })
     }
 
-    fun sendMouseClick(button: String, normX: Float, normY: Float) {
-        val x = normX.coerceIn(0f, 1f).toDouble()
-        val y = normY.coerceIn(0f, 1f).toDouble()
+    fun sendMouseDown(button: String, normX: Float, normY: Float) {
         sendJson(JSONObject().apply {
             put("type", "mouse_down")
             put("button", button)
-            put("x", x)
-            put("y", y)
+            put("x", normX.coerceIn(0f, 1f).toDouble())
+            put("y", normY.coerceIn(0f, 1f).toDouble())
         })
+    }
+
+    fun sendMouseUp(button: String, normX: Float, normY: Float) {
         sendJson(JSONObject().apply {
             put("type", "mouse_up")
             put("button", button)
-            put("x", x)
-            put("y", y)
+            put("x", normX.coerceIn(0f, 1f).toDouble())
+            put("y", normY.coerceIn(0f, 1f).toDouble())
         })
+    }
+
+    fun sendMouseClick(button: String, normX: Float, normY: Float) {
+        sendMouseDown(button, normX, normY)
+        sendMouseUp(button, normX, normY)
     }
 
     fun sendMouseWheel(dx: Int, dy: Int) {

@@ -25,7 +25,7 @@ import (
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/updater"
 )
 
-const AppVersion = "1.2.1"
+const AppVersion = "1.3.0"
 
 type Server struct {
 	cfgPath    string

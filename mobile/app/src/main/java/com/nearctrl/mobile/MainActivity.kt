@@ -3,6 +3,8 @@ package com.nearctrl.mobile
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -45,6 +47,9 @@ class MainActivity : ComponentActivity() {
                 var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
                 var updateStatus by remember { mutableStateOf<String?>(null) }
                 var updateProgress by remember { mutableStateOf<Int?>(null) }
+                var isLandscape by remember {
+                    mutableStateOf(resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+                }
 
                 val filePicker = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.GetContent()
@@ -84,6 +89,9 @@ class MainActivity : ComponentActivity() {
                             name = cur.deviceName,
                             address = cur.hostAddress
                         )
+                    } else if (isLandscape) {
+                        isLandscape = false
+                        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                     }
                 }
 
@@ -108,7 +116,10 @@ class MainActivity : ComponentActivity() {
                             connected = cur,
                             frame = frame,
                             notice = notice,
+                            isLandscape = isLandscape,
                             onMouseMove = remoteClient::sendMouseMove,
+                            onMouseDown = remoteClient::sendMouseDown,
+                            onMouseUp = remoteClient::sendMouseUp,
                             onMouseClick = remoteClient::sendMouseClick,
                             onMouseWheel = remoteClient::sendMouseWheel,
                             onSendText = remoteClient::sendText,
@@ -126,6 +137,15 @@ class MainActivity : ComponentActivity() {
                             onFetchRemoteClipboard = remoteClient::requestClipboard,
                             onPickFileToSend = { filePicker.launch("*/*") },
                             onQualityChange = remoteClient::sendQuality,
+                            onToggleOrientation = {
+                                val nextLandscape = !isLandscape
+                                isLandscape = nextLandscape
+                                requestedOrientation = if (nextLandscape) {
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                } else {
+                                    ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                }
+                            },
                             onDisconnect = remoteClient::disconnect
                         )
                     }
