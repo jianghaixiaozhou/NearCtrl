@@ -68,10 +68,10 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
         crate::platform::android_log::initialize();
         #[cfg(feature = "mediacodec")]
         scrap::mediacodec::check_mediacodec();
-        if !Config::get_option("custom-rendezvous-server").trim().is_empty() {
+        if !config::Config::get_option("custom-rendezvous-server").trim().is_empty() {
             crate::common::test_rendezvous_server();
         } else {
-            Config::update_latency("direct-lan", 1);
+            config::Config::update_latency("direct-lan", 1);
         }
         crate::common::test_nat_type();
     }
