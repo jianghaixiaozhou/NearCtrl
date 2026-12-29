@@ -111,49 +111,53 @@ fun RemoteScreen(
             )
         }
 
+        fun mapToNormalized(x: Float, y: Float): Pair<Float, Float>? {
+            val vw = viewportSize.width.toFloat()
+            val vh = viewportSize.height.toFloat()
+            if (vw <= 0f || vh <= 0f) return null
+            val fw = frame?.width?.toFloat() ?: vw
+            val fh = frame?.height?.toFloat() ?: vh
+            if (fw <= 0f || fh <= 0f) return null
+            val scale = minOf(vw / fw, vh / fh)
+            val drawW = fw * scale
+            val drawH = fh * scale
+            val offsetX = (vw - drawW) / 2f
+            val offsetY = (vh - drawH) / 2f
+            val nx = ((x - offsetX) / drawW).coerceIn(0f, 1f)
+            val ny = ((y - offsetY) / drawH).coerceIn(0f, 1f)
+            return nx to ny
+        }
+
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .onSizeChanged { viewportSize = it }
-                .pointerInput(viewportSize) {
+                .pointerInput(viewportSize, frame?.width, frame?.height) {
                     detectTapGestures(
                         onTap = { offset ->
-                            if (viewportSize.width > 0 && viewportSize.height > 0) {
-                                onMouseClick(
-                                    "left",
-                                    offset.x / viewportSize.width,
-                                    offset.y / viewportSize.height
-                                )
+                            mapToNormalized(offset.x, offset.y)?.let { (nx, ny) ->
+                                onMouseClick("left", nx, ny)
                             }
                         },
                         onDoubleTap = { offset ->
-                            if (viewportSize.width > 0 && viewportSize.height > 0) {
-                                val nx = offset.x / viewportSize.width
-                                val ny = offset.y / viewportSize.height
+                            mapToNormalized(offset.x, offset.y)?.let { (nx, ny) ->
                                 onMouseClick("left", nx, ny)
                                 onMouseClick("left", nx, ny)
                             }
                         },
                         onLongPress = { offset ->
-                            if (viewportSize.width > 0 && viewportSize.height > 0) {
-                                onMouseClick(
-                                    "right",
-                                    offset.x / viewportSize.width,
-                                    offset.y / viewportSize.height
-                                )
+                            mapToNormalized(offset.x, offset.y)?.let { (nx, ny) ->
+                                onMouseClick("right", nx, ny)
                             }
                         }
                     )
                 }
-                .pointerInput(viewportSize) {
+                .pointerInput(viewportSize, frame?.width, frame?.height) {
                     detectDragGestures { change, _ ->
                         change.consume()
-                        if (viewportSize.width > 0 && viewportSize.height > 0) {
-                            onMouseMove(
-                                change.position.x / viewportSize.width,
-                                change.position.y / viewportSize.height
-                            )
+                        mapToNormalized(change.position.x, change.position.y)?.let { (nx, ny) ->
+                            onMouseMove(nx, ny)
                         }
                     }
                 },

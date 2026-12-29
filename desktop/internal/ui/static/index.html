@@ -399,6 +399,7 @@
 
     .viewer-stage {
       flex: 1;
+      min-height: 0;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -406,10 +407,12 @@
       outline: none;
     }
 
+    .viewer-stage.drag-over {
+      box-shadow: inset 0 0 0 3px var(--primary);
+    }
+
     #remoteCanvas {
-      max-width: 100%;
-      max-height: 100%;
-      object-fit: contain;
+      display: block;
       cursor: crosshair;
       user-select: none;
     }
@@ -421,7 +424,7 @@
       <div class="brand">
         <span class="status-dot"></span>
         <span>NearCtrl</span>
-        <span id="versionText" style="font-size:13px;font-weight:400;color:var(--muted);">v1.2.0</span>
+        <span id="versionText" style="font-size:13px;font-weight:400;color:var(--muted);">v1.2.1</span>
       </div>
       <div class="header-right">
         <div class="host-meta" id="hostMeta">托盘常驻就绪</div>
@@ -524,10 +527,6 @@
       <div id="viewerTitle">远程连接中…</div>
       <div class="viewer-controls">
         <span id="latencyText">-- ms</span>
-        <input type="file" id="filePicker" style="display:none;" multiple />
-        <button class="btn-dark" id="sendFileBtn">传文件</button>
-        <button class="btn-dark" id="pasteClipBtn">粘贴本机剪贴板</button>
-        <button class="btn-dark" id="fetchClipBtn">复制远端剪贴板</button>
         <select id="qualitySelect">
           <option value="low">流畅 (50%)</option>
           <option value="med" selected>均衡 (70%)</option>
@@ -939,17 +938,14 @@
           } else if (msg.type === 'pong' && msg.ts) {
             $('latencyText').textContent = `${Date.now() - msg.ts} ms`;
           } else if (msg.type === 'clipboard_ack') {
-            showViewerNotice(msg.ok ? '已将剪贴板内容粘贴到远端电脑' : `剪贴板同步失败：${msg.error}`);
+            if (!msg.ok && msg.error) {
+              showViewerNotice(`剪贴板同步失败：${msg.error}`);
+            }
           } else if (msg.type === 'clipboard_data') {
             if (msg.ok && msg.text) {
               try {
                 await navigator.clipboard.writeText(msg.text);
-                showViewerNotice('已复制远端电脑剪贴板到本机');
-              } catch {
-                showViewerNotice(`远端剪贴板：${msg.text.slice(0, 60)}`);
-              }
-            } else {
-              showViewerNotice('远端电脑剪贴板为空');
+              } catch {}
             }
           } else if (msg.type === 'file_ack') {
             showViewerNotice(msg.ok
@@ -970,6 +966,7 @@
           if (canvas.width !== w || canvas.height !== h) {
             canvas.width = w;
             canvas.height = h;
+            fitRemoteCanvas();
           }
           ctx.drawImage(img, 0, 0, w, h);
           URL.revokeObjectURL(url);
@@ -1036,43 +1033,36 @@
       }));
     }
 
-    $('sendFileBtn').addEventListener('click', () => $('filePicker').click());
-    $('filePicker').addEventListener('change', async (e) => {
-      for (const f of e.target.files) {
-        await sendFile(f);
-      }
-      e.target.value = '';
-    });
+    function fitRemoteCanvas() {
+      const stage = $('viewerStage');
+      const canvas = $('remoteCanvas');
+      const sw = stage.clientWidth;
+      const sh = stage.clientHeight;
+      if (!sw || !sh || !canvas.width || !canvas.height) return;
+      const scale = Math.min(sw / canvas.width, sh / canvas.height);
+      canvas.style.width = `${Math.floor(canvas.width * scale)}px`;
+      canvas.style.height = `${Math.floor(canvas.height * scale)}px`;
+    }
 
-    $('viewerStage').addEventListener('dragover', e => e.preventDefault());
+    window.addEventListener('resize', fitRemoteCanvas);
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(fitRemoteCanvas).observe($('viewerStage'));
+    }
+
+    $('viewerStage').addEventListener('dragover', e => {
+      e.preventDefault();
+      $('viewerStage').classList.add('drag-over');
+    });
+    $('viewerStage').addEventListener('dragleave', () => {
+      $('viewerStage').classList.remove('drag-over');
+    });
     $('viewerStage').addEventListener('drop', async (e) => {
       e.preventDefault();
+      $('viewerStage').classList.remove('drag-over');
       if (!e.dataTransfer || !e.dataTransfer.files) return;
       for (const f of e.dataTransfer.files) {
         await sendFile(f);
       }
-    });
-
-    $('pasteClipBtn').addEventListener('click', async () => {
-      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-      try {
-        const text = await navigator.clipboard.readText();
-        if (!text) {
-          showViewerNotice('本机剪贴板为空');
-          return;
-        }
-        state.ws.send(JSON.stringify({ type: 'clipboard_set', text, auto_paste: true }));
-      } catch {
-        const manual = prompt('请输入要粘贴到远端电脑的文本：');
-        if (manual) {
-          state.ws.send(JSON.stringify({ type: 'clipboard_set', text: manual, auto_paste: true }));
-        }
-      }
-    });
-
-    $('fetchClipBtn').addEventListener('click', () => {
-      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-      state.ws.send(JSON.stringify({ type: 'clipboard_get' }));
     });
 
     $('disconnectBtn').addEventListener('click', closeRemote);
@@ -1122,10 +1112,27 @@
       state.ws.send(JSON.stringify({ type: 'mouse_wheel', dx: Math.round(e.deltaX), dy: Math.round(-e.deltaY) }));
     }, { passive: false });
 
-    $('viewerStage').addEventListener('keydown', e => {
+    $('viewerStage').addEventListener('keydown', async e => {
       if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
       e.preventDefault();
+      const lower = (e.key || '').toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && lower === 'v') {
+        try {
+          const text = await navigator.clipboard.readText();
+          if (text) {
+            state.ws.send(JSON.stringify({ type: 'clipboard_set', text, auto_paste: true }));
+            return;
+          }
+        } catch {}
+      }
       state.ws.send(JSON.stringify({ type: 'key_down', key: e.key, code: e.code }));
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (lower === 'c' || lower === 'x')) {
+        setTimeout(() => {
+          if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+            state.ws.send(JSON.stringify({ type: 'clipboard_get' }));
+          }
+        }, 180);
+      }
     });
     $('viewerStage').addEventListener('keyup', e => {
       if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;

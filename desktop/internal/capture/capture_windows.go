@@ -5,33 +5,71 @@ package capture
 import (
 	"fmt"
 	"image"
+	"sync"
 	"syscall"
 	"unsafe"
 )
 
 var (
-	user32               = syscall.NewLazyDLL("user32.dll")
-	gdi32                = syscall.NewLazyDLL("gdi32.dll")
-	procGetSystemMetrics = user32.NewProc("GetSystemMetrics")
-	procGetDC            = user32.NewProc("GetDC")
-	procReleaseDC        = user32.NewProc("ReleaseDC")
-	procCreateCompatibleDC     = gdi32.NewProc("CreateCompatibleDC")
-	procDeleteDC               = gdi32.NewProc("DeleteDC")
-	procCreateCompatibleBitmap = gdi32.NewProc("CreateCompatibleBitmap")
-	procSelectObject           = gdi32.NewProc("SelectObject")
-	procDeleteObject           = gdi32.NewProc("DeleteObject")
-	procBitBlt                 = gdi32.NewProc("BitBlt")
-	procGetDIBits              = gdi32.NewProc("GetDIBits")
+	user32                         = syscall.NewLazyDLL("user32.dll")
+	gdi32                          = syscall.NewLazyDLL("gdi32.dll")
+	shcore                         = syscall.NewLazyDLL("shcore.dll")
+	procSetProcessDpiAwarenessCtx  = user32.NewProc("SetProcessDpiAwarenessContext")
+	procSetProcessDPIAware         = user32.NewProc("SetProcessDPIAware")
+	procSetProcessDpiAwareness     = shcore.NewProc("SetProcessDpiAwareness")
+	procGetSystemMetrics           = user32.NewProc("GetSystemMetrics")
+	procGetDC                      = user32.NewProc("GetDC")
+	procReleaseDC                  = user32.NewProc("ReleaseDC")
+	procGetDeviceCaps              = gdi32.NewProc("GetDeviceCaps")
+	procCreateCompatibleDC         = gdi32.NewProc("CreateCompatibleDC")
+	procDeleteDC                   = gdi32.NewProc("DeleteDC")
+	procCreateCompatibleBitmap     = gdi32.NewProc("CreateCompatibleBitmap")
+	procSelectObject               = gdi32.NewProc("SelectObject")
+	procDeleteObject               = gdi32.NewProc("DeleteObject")
+	procBitBlt                     = gdi32.NewProc("BitBlt")
+	procGetDIBits                  = gdi32.NewProc("GetDIBits")
+
+	dpiOnce sync.Once
 )
 
 const (
-	smCXScreen   = 0
-	smCYScreen   = 1
-	srcCopy      = 0x00CC0020
-	captureBlt   = 0x40000000
-	biRGB        = 0
-	dibRGBColors = 0
+	smCXScreen     = 0
+	smCYScreen     = 1
+	desktopVertRes = 117
+	desktopHorzRes = 118
+	srcCopy        = 0x00CC0020
+	captureBlt     = 0x40000000
+	biRGB          = 0
+	dibRGBColors   = 0
+
+	// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+	dpiAwarenessContextPerMonitorAwareV2 = ^uintptr(3)
+	processPerMonitorDPIAware            = 2
 )
+
+func init() {
+	enableDPIAwareness()
+}
+
+func enableDPIAwareness() {
+	dpiOnce.Do(func() {
+		if err := procSetProcessDpiAwarenessCtx.Find(); err == nil {
+			ret, _, _ := procSetProcessDpiAwarenessCtx.Call(dpiAwarenessContextPerMonitorAwareV2)
+			if ret != 0 {
+				return
+			}
+		}
+		if err := procSetProcessDpiAwareness.Find(); err == nil {
+			ret, _, _ := procSetProcessDpiAwareness.Call(processPerMonitorDPIAware)
+			if ret == 0 {
+				return
+			}
+		}
+		if err := procSetProcessDPIAware.Find(); err == nil {
+			procSetProcessDPIAware.Call()
+		}
+	})
+}
 
 type bitmapInfoHeader struct {
 	BiSize          uint32
@@ -50,10 +88,20 @@ type bitmapInfoHeader struct {
 type windowsCapturer struct{}
 
 func New() Capturer {
+	enableDPIAwareness()
 	return &windowsCapturer{}
 }
 
 func (c *windowsCapturer) Size() (int, int) {
+	enableDPIAwareness()
+	if hdcScreen, _, _ := procGetDC.Call(0); hdcScreen != 0 {
+		w, _, _ := procGetDeviceCaps.Call(hdcScreen, desktopHorzRes)
+		h, _, _ := procGetDeviceCaps.Call(hdcScreen, desktopVertRes)
+		procReleaseDC.Call(0, hdcScreen)
+		if w > 0 && h > 0 {
+			return int(w), int(h)
+		}
+	}
 	w, _, _ := procGetSystemMetrics.Call(smCXScreen)
 	h, _, _ := procGetSystemMetrics.Call(smCYScreen)
 	return int(w), int(h)
