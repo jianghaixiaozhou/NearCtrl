@@ -137,6 +137,7 @@ class MainActivity : ComponentActivity() {
                             onFetchRemoteClipboard = remoteClient::requestClipboard,
                             onPickFileToSend = { filePicker.launch("*/*") },
                             onQualityChange = remoteClient::sendQuality,
+                            onSelectMonitor = remoteClient::sendSelectMonitor,
                             onToggleOrientation = {
                                 val nextLandscape = !isLandscape
                                 isLandscape = nextLandscape

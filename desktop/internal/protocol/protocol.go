@@ -46,8 +46,19 @@ type Message struct {
 	FileName   string   `json:"file_name,omitempty"`
 	FileSize   int64    `json:"file_size,omitempty"`
 	Data       string   `json:"data,omitempty"`
-	SavedPath  string   `json:"saved_path,omitempty"`
-	OK         bool     `json:"ok,omitempty"`
+	SavedPath    string        `json:"saved_path,omitempty"`
+	OK           bool          `json:"ok,omitempty"`
+	MonitorIndex *int          `json:"monitor_index,omitempty"`
+	Monitors     []MonitorDesc `json:"monitors,omitempty"`
+}
+
+// MonitorDesc mirrors capture.MonitorInfo for JSON wire messages.
+type MonitorDesc struct {
+	Index   int    `json:"index"`
+	Name    string `json:"name"`
+	Width   int    `json:"width"`
+	Height  int    `json:"height"`
+	Primary bool   `json:"primary"`
 }
 
 // EncodeJPEGFrame packs [0x01][uint16 width][uint16 height][jpeg bytes].

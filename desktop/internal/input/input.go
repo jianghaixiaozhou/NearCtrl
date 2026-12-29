@@ -12,6 +12,12 @@ type Controller interface {
 	Shortcut(keys []string) error
 }
 
+// BoundsAwareController maps normalized [0,1] coordinates onto a specific monitor
+// rectangle within the OS virtual desktop.
+type BoundsAwareController interface {
+	SetCaptureBounds(x, y, w, h int)
+}
+
 // Clamp01 clamps normalized coordinates to [0, 1].
 func Clamp01(v float64) float64 {
 	if v < 0 {

@@ -413,7 +413,7 @@
 
     #remoteCanvas {
       display: block;
-      cursor: crosshair;
+      cursor: default;
       user-select: none;
     }
   </style>
@@ -424,7 +424,7 @@
       <div class="brand">
         <span class="status-dot"></span>
         <span>NearCtrl</span>
-        <span id="versionText" style="font-size:13px;font-weight:400;color:var(--muted);">v1.3.1</span>
+        <span id="versionText" style="font-size:13px;font-weight:400;color:var(--muted);">v1.3.2</span>
       </div>
       <div class="header-right">
         <div class="host-meta" id="hostMeta">托盘常驻就绪</div>
@@ -527,6 +527,7 @@
       <div id="viewerTitle">远程连接中…</div>
       <div class="viewer-controls">
         <span id="latencyText">-- ms</span>
+        <select id="monitorSelect" style="display:none;"></select>
         <select id="qualitySelect">
           <option value="low">流畅 (50%)</option>
           <option value="med" selected>均衡 (70%)</option>
@@ -925,6 +926,16 @@
             $('viewer').classList.add('active');
             const remoteName = msg.device_name || formatId(targetId);
             $('viewerTitle').textContent = `${remoteName} · ${msg.mode === 'permanent' ? '长期码' : '临时码'}`;
+            const monSel = $('monitorSelect');
+            if (Array.isArray(msg.monitors) && msg.monitors.length > 1) {
+              monSel.innerHTML = msg.monitors.map(m =>
+                `<option value="${m.index}">${m.name} (${m.width}×${m.height})</option>`
+              ).join('') + '<option value="-1">全部显示器</option>';
+              monSel.value = String(typeof msg.monitor_index === 'number' ? msg.monitor_index : 0);
+              monSel.style.display = 'inline-block';
+            } else {
+              monSel.style.display = 'none';
+            }
             $('viewerStage').focus();
             saveRecent(targetId, remoteName, addr);
             state.pingTimer = setInterval(() => {
@@ -1066,6 +1077,11 @@
     });
 
     $('disconnectBtn').addEventListener('click', closeRemote);
+
+    $('monitorSelect').addEventListener('change', (e) => {
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+      state.ws.send(JSON.stringify({ type: 'select_monitor', monitor_index: parseInt(e.target.value, 10) }));
+    });
 
     $('qualitySelect').addEventListener('change', (e) => {
       if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;

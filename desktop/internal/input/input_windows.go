@@ -3,14 +3,16 @@
 package input
 
 import (
+	"sync"
 	"syscall"
 	"unicode/utf16"
 	"unsafe"
 )
 
 var (
-	user32        = syscall.NewLazyDLL("user32.dll")
-	procSendInput = user32.NewProc("SendInput")
+	user32               = syscall.NewLazyDLL("user32.dll")
+	procSendInput        = user32.NewProc("SendInput")
+	procGetSystemMetrics = user32.NewProc("GetSystemMetrics")
 )
 
 const (
@@ -25,8 +27,14 @@ const (
 	mouseEventMiddleDown = 0x0020
 	mouseEventMiddleUp   = 0x0040
 	mouseEventWheel      = 0x0800
-	mouseEventHWheel     = 0x01000
-	mouseEventAbsolute   = 0x8000
+	mouseEventHWheel      = 0x01000
+	mouseEventVirtualDesk = 0x4000
+	mouseEventAbsolute    = 0x8000
+
+	smXVirtualScreen  = 76
+	smYVirtualScreen  = 77
+	smCXVirtualScreen = 78
+	smCYVirtualScreen = 79
 
 	keyEventKeyUp   = 0x0002
 	keyEventUnicode = 0x0004
@@ -62,21 +70,68 @@ type keyInputUnion struct {
 	_   [8]byte // match sizeof(INPUT) = 40 bytes on amd64
 }
 
-type windowsController struct{}
+type windowsController struct {
+	mu      sync.RWMutex
+	boundsX int
+	boundsY int
+	boundsW int
+	boundsH int
+}
 
 func New() Controller {
 	return &windowsController{}
 }
 
+func (c *windowsController) SetCaptureBounds(x, y, w, h int) {
+	c.mu.Lock()
+	c.boundsX = x
+	c.boundsY = y
+	c.boundsW = w
+	c.boundsH = h
+	c.mu.Unlock()
+}
+
 func (c *windowsController) MoveMouse(normX, normY float64) error {
-	x := int32(Clamp01(normX) * 65535)
-	y := int32(Clamp01(normY) * 65535)
+	nx := Clamp01(normX)
+	ny := Clamp01(normY)
+
+	c.mu.RLock()
+	bx, by, bw, bh := c.boundsX, c.boundsY, c.boundsW, c.boundsH
+	c.mu.RUnlock()
+
+	var x, y int32
+	flags := uint32(mouseEventMove | mouseEventAbsolute)
+
+	if bw > 1 && bh > 1 {
+		vxRaw, _, _ := procGetSystemMetrics.Call(smXVirtualScreen)
+		vyRaw, _, _ := procGetSystemMetrics.Call(smYVirtualScreen)
+		vwRaw, _, _ := procGetSystemMetrics.Call(smCXVirtualScreen)
+		vhRaw, _, _ := procGetSystemMetrics.Call(smCYVirtualScreen)
+		vLeft := int(int32(vxRaw))
+		vTop := int(int32(vyRaw))
+		vWidth := int(int32(vwRaw))
+		vHeight := int(int32(vhRaw))
+		if vWidth > 1 && vHeight > 1 {
+			px := float64(bx) + nx*float64(bw-1)
+			py := float64(by) + ny*float64(bh-1)
+			x = int32(Clamp01((px-float64(vLeft))/float64(vWidth-1)) * 65535)
+			y = int32(Clamp01((py-float64(vTop))/float64(vHeight-1)) * 65535)
+			flags |= mouseEventVirtualDesk
+		} else {
+			x = int32(nx * 65535)
+			y = int32(ny * 65535)
+		}
+	} else {
+		x = int32(nx * 65535)
+		y = int32(ny * 65535)
+	}
+
 	in := inputUnion{
 		typ: inputMouse,
 		mi: mouseInput{
 			dx:      x,
 			dy:      y,
-			dwFlags: mouseEventMove | mouseEventAbsolute,
+			dwFlags: flags,
 		},
 	}
 	procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))

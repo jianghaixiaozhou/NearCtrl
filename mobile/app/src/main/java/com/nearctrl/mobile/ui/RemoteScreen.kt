@@ -88,6 +88,7 @@ fun RemoteScreen(
     onFetchRemoteClipboard: () -> Unit,
     onPickFileToSend: () -> Unit,
     onQualityChange: (QualityPreset) -> Unit,
+    onSelectMonitor: (Int) -> Unit,
     onToggleOrientation: () -> Unit,
     onDisconnect: () -> Unit
 ) {
@@ -243,6 +244,21 @@ fun RemoteScreen(
                         Text("1:1", color = Color(0xFF93C5FD), fontSize = 12.sp)
                     }
                 }
+                if (connected.monitors.size > 1) {
+                    val curIdx = connected.activeMonitorIndex
+                    val nextIdx = when {
+                        curIdx == -1 -> 0
+                        curIdx + 1 < connected.monitors.size -> curIdx + 1
+                        else -> -1
+                    }
+                    val label = if (curIdx == -1) "全屏" else "屏${curIdx + 1}"
+                    TextButton(
+                        onClick = { onSelectMonitor(nextIdx) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(label, color = Color(0xFF93C5FD), fontSize = 12.sp)
+                    }
+                }
                 TextButton(
                     onClick = onToggleOrientation,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
@@ -297,9 +313,6 @@ fun RemoteScreen(
                 .clipToBounds()
                 .onSizeChanged { viewportSize = it }
                 .pointerInput(Unit) {
-                    var lastTapTime = 0L
-                    var lastTapNorm = Offset.Zero
-
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
                         val downTime = System.currentTimeMillis()
@@ -452,19 +465,12 @@ fun RemoteScreen(
                         }
 
                         if (maxPointerCount == 1 && !moved && !longPressTriggered) {
-                            val now = System.currentTimeMillis()
                             if (currentMode == ControlMode.MOUSE) {
                                 if (currentDragLocked) {
                                     isDragLocked = false
                                     onMouseUp("left", currentCursor.x, currentCursor.y)
                                 } else {
                                     onMouseClick("left", currentCursor.x, currentCursor.y)
-                                    if (now - lastTapTime < 280L) {
-                                        onMouseClick("left", currentCursor.x, currentCursor.y)
-                                        lastTapTime = 0L
-                                    } else {
-                                        lastTapTime = now
-                                    }
                                 }
                                 normToScreen(currentCursor)?.let { tapPulse = TapPulse(it, false) }
                             } else {
@@ -474,16 +480,7 @@ fun RemoteScreen(
                                         isDragLocked = false
                                         onMouseUp("left", n.x, n.y)
                                     } else {
-                                        val isQuickDouble = (now - lastTapTime < 280L) &&
-                                            hypot(n.x - lastTapNorm.x, n.y - lastTapNorm.y) < 0.06f
                                         onMouseClick("left", n.x, n.y)
-                                        if (isQuickDouble) {
-                                            onMouseClick("left", n.x, n.y)
-                                            lastTapTime = 0L
-                                        } else {
-                                            lastTapTime = now
-                                            lastTapNorm = n
-                                        }
                                     }
                                     tapPulse = TapPulse(startPos, false)
                                 }

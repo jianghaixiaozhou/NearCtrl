@@ -6,10 +6,30 @@ import (
 	"image/jpeg"
 )
 
-// Capturer captures the primary display as an RGBA image.
+// MonitorInfo describes an available physical display.
+type MonitorInfo struct {
+	Index   int    `json:"index"`
+	Name    string `json:"name"`
+	X       int    `json:"x"`
+	Y       int    `json:"y"`
+	Width   int    `json:"width"`
+	Height  int    `json:"height"`
+	Primary bool   `json:"primary"`
+}
+
+// Capturer captures the active display as an RGBA image.
 type Capturer interface {
 	Capture() (*image.RGBA, error)
 	Size() (int, int)
+}
+
+// MultiMonitorCapturer is optionally implemented by OS capturers supporting multiple displays.
+// Index -1 selects the full virtual desktop spanning all monitors.
+type MultiMonitorCapturer interface {
+	Monitors() []MonitorInfo
+	ActiveMonitor() int
+	SelectMonitor(index int) MonitorInfo
+	ActiveBounds() (x, y, w, h int)
 }
 
 // EncodeJPEG scales the image if scale < 1.0 and encodes it to JPEG bytes.

@@ -10,6 +10,7 @@ import android.util.Base64
 import com.nearctrl.mobile.protocol.AuthCrypto
 import com.nearctrl.mobile.protocol.ConnectionState
 import com.nearctrl.mobile.protocol.QualityPreset
+import com.nearctrl.mobile.protocol.RemoteMonitor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -234,6 +235,13 @@ class RemoteClient(private val scope: CoroutineScope) {
         }
     }
 
+    fun sendSelectMonitor(index: Int) {
+        sendJson(JSONObject().apply {
+            put("type", "select_monitor")
+            put("monitor_index", index)
+        })
+    }
+
     fun sendQuality(preset: QualityPreset) {
         sendJson(JSONObject().apply {
             put("type", "settings")
@@ -272,13 +280,37 @@ class RemoteClient(private val scope: CoroutineScope) {
                     }.toString())
                 }
                 "auth_ok" -> {
+                    val monList = mutableListOf<RemoteMonitor>()
+                    val arr = msg.optJSONArray("monitors")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            monList.add(
+                                RemoteMonitor(
+                                    index = o.optInt("index", i),
+                                    name = o.optString("name", "屏${i + 1}"),
+                                    width = o.optInt("width", 0),
+                                    height = o.optInt("height", 0),
+                                    primary = o.optBoolean("primary", i == 0)
+                                )
+                            )
+                        }
+                    }
                     _state.value = ConnectionState.Connected(
                         deviceId = msg.optString("device_id", targetId),
                         deviceName = msg.optString("device_name", AuthCrypto.formatDeviceId(targetId)),
                         hostAddress = hostAddr,
-                        authMode = msg.optString("mode", "temporary")
+                        authMode = msg.optString("mode", "temporary"),
+                        monitors = monList,
+                        activeMonitorIndex = msg.optInt("monitor_index", 0)
                     )
                     startPing()
+                }
+                "monitor_changed" -> {
+                    val cur = _state.value
+                    if (cur is ConnectionState.Connected) {
+                        _state.value = cur.copy(activeMonitorIndex = msg.optInt("monitor_index", cur.activeMonitorIndex))
+                    }
                 }
                 "auth_error" -> {
                     val err = msg.optString("error", "验证码错误")

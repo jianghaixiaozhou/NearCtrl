@@ -35,7 +35,17 @@ sealed interface ConnectionState {
         val deviceName: String,
         val hostAddress: String,
         val authMode: String,
-        val latencyMs: Long? = null
+        val latencyMs: Long? = null,
+        val monitors: List<RemoteMonitor> = emptyList(),
+        val activeMonitorIndex: Int = 0
     ) : ConnectionState
     data class Error(val message: String) : ConnectionState
 }
+
+data class RemoteMonitor(
+    val index: Int,
+    val name: String,
+    val width: Int,
+    val height: Int,
+    val primary: Boolean
+)

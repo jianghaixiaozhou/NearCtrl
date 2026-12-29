@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -25,7 +26,7 @@ import (
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/updater"
 )
 
-const AppVersion = "1.3.1"
+const AppVersion = "1.3.2"
 
 type Server struct {
 	cfgPath    string
@@ -354,14 +355,36 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.authMgr.OnSessionClosed(mode)
 
+	var monDescs []protocol.MonitorDesc
+	var activeMonIdx *int
+	if mm, ok := s.capturer.(capture.MultiMonitorCapturer); ok {
+		for _, m := range mm.Monitors() {
+			monDescs = append(monDescs, protocol.MonitorDesc{
+				Index:   m.Index,
+				Name:    m.Name,
+				Width:   m.Width,
+				Height:  m.Height,
+				Primary: m.Primary,
+			})
+		}
+		curIdx := mm.ActiveMonitor()
+		activeMonIdx = &curIdx
+		if ba, ok := s.inputCtrl.(input.BoundsAwareController); ok {
+			bx, by, bw, bh := mm.ActiveBounds()
+			ba.SetCaptureBounds(bx, by, bw, bh)
+		}
+	}
+
 	_ = conn.SetReadDeadline(time.Time{})
 	if err := conn.WriteJSON(protocol.Message{
-		Type:       "auth_ok",
-		DeviceID:   s.authMgr.DeviceID(),
-		DeviceName: s.cfg.DeviceName,
-		Mode:       string(mode),
-		Width:      sw,
-		Height:     sh,
+		Type:         "auth_ok",
+		DeviceID:     s.authMgr.DeviceID(),
+		DeviceName:   s.cfg.DeviceName,
+		Mode:         string(mode),
+		Width:        sw,
+		Height:       sh,
+		MonitorIndex: activeMonIdx,
+		Monitors:     monDescs,
 	}); err != nil {
 		return
 	}
@@ -374,6 +397,7 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 
 	var writeMu sync.Mutex
 	var settingsMu sync.RWMutex
+	var forceFrame atomic.Bool
 	fps := 20
 	quality := 70
 	scale := 0.8
@@ -403,7 +427,7 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 			img, capErr := s.capturer.Capture()
 			if capErr == nil && img != nil {
 				fw, fh, jpg, encErr := capture.EncodeJPEG(img, curScale, curQuality)
-				if encErr == nil && !bytes.Equal(jpg, lastFrame) {
+				if encErr == nil && (forceFrame.Swap(false) || !bytes.Equal(jpg, lastFrame)) {
 					lastFrame = jpg
 					frame := protocol.EncodeJPEGFrame(fw, fh, jpg)
 					writeMu.Lock()
@@ -507,6 +531,23 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 					SavedPath:  savedPath,
 					OK:         true,
 				})
+			}
+		case "select_monitor":
+			if msg.MonitorIndex != nil {
+				if mm, ok := s.capturer.(capture.MultiMonitorCapturer); ok {
+					m := mm.SelectMonitor(*msg.MonitorIndex)
+					if ba, ok := s.inputCtrl.(input.BoundsAwareController); ok {
+						ba.SetCaptureBounds(m.X, m.Y, m.Width, m.Height)
+					}
+					forceFrame.Store(true)
+					idx := m.Index
+					writeJSONMsg(protocol.Message{
+						Type:         "monitor_changed",
+						MonitorIndex: &idx,
+						Width:        m.Width,
+						Height:       m.Height,
+					})
+				}
 			}
 		case "settings":
 			settingsMu.Lock()
