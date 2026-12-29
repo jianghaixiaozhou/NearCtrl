@@ -20,11 +20,14 @@ enum class QualityPreset(
     val label: String,
     val fps: Int,
     val quality: Int,
-    val scale: Double
+    val scale: Double,
+    val bitrateKbps: Int,
+    val auto: Boolean = false
 ) {
-    SMOOTH("流畅", 15, 50, 0.6),
-    BALANCED("均衡", 20, 70, 0.8),
-    HIGH("高清", 25, 88, 1.0)
+    AUTO("自动", 30, 72, 0.85, 2800, true),
+    SMOOTH("流畅", 24, 55, 0.70, 1200, false),
+    BALANCED("均衡", 30, 72, 0.85, 2800, false),
+    HIGH("高清", 30, 84, 1.00, 4800, false)
 }
 
 sealed interface ConnectionState {
@@ -37,7 +40,11 @@ sealed interface ConnectionState {
         val authMode: String,
         val latencyMs: Long? = null,
         val monitors: List<RemoteMonitor> = emptyList(),
-        val activeMonitorIndex: Int = 0
+        val activeMonitorIndex: Int = 0,
+        val h264Enabled: Boolean = false,
+        val videoWidth: Int = 0,
+        val videoHeight: Int = 0,
+        val streamBadge: String = ""
     ) : ConnectionState
     data class Error(val message: String) : ConnectionState
 }

@@ -21,12 +21,15 @@ import (
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/discovery"
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/input"
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/protocol"
+	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/rtc"
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/transfer"
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/ui"
 	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/updater"
+	"github.com/jianghaixiaozhou/NearCtrl/desktop/internal/video"
+	"github.com/pion/webrtc/v4"
 )
 
-const AppVersion = "1.4.0"
+const AppVersion = "2.0.0"
 
 type Server struct {
 	cfgPath    string
@@ -376,6 +379,7 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = conn.SetReadDeadline(time.Time{})
+	hasH264 := video.H264Available()
 	if err := conn.WriteJSON(protocol.Message{
 		Type:         "auth_ok",
 		DeviceID:     s.authMgr.DeviceID(),
@@ -385,6 +389,8 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 		Height:       sh,
 		MonitorIndex: activeMonIdx,
 		Monitors:     monDescs,
+		H264:         hasH264,
+		WebRTC:       hasH264,
 	}); err != nil {
 		return
 	}
@@ -395,26 +401,60 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 	receiver := transfer.NewReceiver(s.receiveDir)
 	defer receiver.AbortAll()
 
+	abr := video.NewAdaptiveController()
+	h264Enc := video.NewH264Encoder()
+	defer h264Enc.Close()
+
 	var writeMu sync.Mutex
-	var settingsMu sync.RWMutex
+	var rtcMu sync.Mutex
+	var rtcSess *rtc.Session
+	defer func() {
+		rtcMu.Lock()
+		if rtcSess != nil {
+			rtcSess.Close()
+		}
+		rtcMu.Unlock()
+	}()
+
+	var streamMode atomic.Value // "tiles" | "h264_ws" | "webrtc"
+	streamMode.Store("tiles")
+
 	var forceFrame atomic.Bool
+	var forceKeyframe atomic.Bool
+	var h264Disabled atomic.Bool
 	var inFlight atomic.Int32
 	var lastAckAt atomic.Int64
 	lastAckAt.Store(time.Now().UnixMilli())
-	fps := 24
-	quality := 68
-	scale := 0.8
+	var lastEncodeMs atomic.Int32
 
 	writeJSONMsg := func(m protocol.Message) {
 		writeMu.Lock()
-		_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		_ = conn.WriteJSON(m)
 		writeMu.Unlock()
 	}
 
-	// Screen streaming goroutine (dirty-tile delta + backpressure)
+	sendStreamInfo := func(codec, transport string) {
+		auto, fps, scale, bps, _ := abr.Current()
+		a := auto
+		writeJSONMsg(protocol.Message{
+			Type:        "stream_info",
+			Codec:       codec,
+			Transport:   transport,
+			Auto:        &a,
+			FPS:         fps,
+			Scale:       scale,
+			BitrateKbps: bps / 1000,
+		})
+	}
+
+	// Screen streaming goroutine: WebRTC H.264 / WS H.264 / Dirty-Tile MJPEG fallback
 	go func() {
-		enc := capture.NewTileEncoder(128)
+		tileEnc := capture.NewTileEncoder(128)
+		streamStart := time.Now()
+		lastInfoAt := time.Time{}
+		lastInfoMode := ""
+
 		for {
 			select {
 			case <-ctx.Done():
@@ -422,62 +462,123 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 			default:
 			}
 
-			// Backpressure: cap unacknowledged frames in flight to 2 (auto-release after 350ms for older clients)
-			if inFlight.Load() >= 2 && time.Now().UnixMilli()-lastAckAt.Load() < 350 {
+			_, curFPS, curScale, curBps, curQuality := abr.Current()
+			curMode := streamMode.Load().(string)
+
+			rtcMu.Lock()
+			activeRTC := rtcSess
+			rtcMu.Unlock()
+			useWebRTC := activeRTC != nil && activeRTC.IsConnected() && !h264Disabled.Load()
+			useH264WS := !useWebRTC && curMode == "h264_ws" && !h264Disabled.Load()
+
+			// Backpressure for WebSocket modes (WebRTC uses UDP + RTCP ABR)
+			if !useWebRTC && inFlight.Load() >= 2 && time.Now().UnixMilli()-lastAckAt.Load() < 350 {
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(12 * time.Millisecond):
+				case <-time.After(10 * time.Millisecond):
 					continue
 				}
 			}
 
-			settingsMu.RLock()
-			curFPS, curQuality, curScale := fps, quality, scale
-			settingsMu.RUnlock()
-
 			start := time.Now()
+			interval := time.Second / time.Duration(max(10, curFPS))
 			needFull := forceFrame.Swap(false)
 			if needFull {
-				enc.Reset()
+				tileEnc.Reset()
+				forceKeyframe.Store(true)
 			}
 
 			img, capErr := s.capturer.Capture()
 			if capErr == nil && img != nil {
-				changed, isFull, fw, fh, fullJPG, tiles, encErr := enc.Encode(img, curScale, curQuality, needFull)
-				if encErr == nil && changed {
-					var frame []byte
-					if isFull {
-						frame = protocol.EncodeJPEGFrame(fw, fh, fullJPG)
-					} else {
-						pt := make([]protocol.TileFrame, len(tiles))
-						for i, t := range tiles {
-							pt[i] = protocol.TileFrame{X: t.X, Y: t.Y, W: t.W, H: t.H, JPEG: t.JPEG}
+				encStart := time.Now()
+				if useWebRTC || useH264WS {
+					ts := time.Since(streamStart)
+					fk := forceKeyframe.Swap(false)
+					pkts, fw, fh, hErr := h264Enc.EncodeRGBA(img, curScale, curFPS, curBps, ts, interval, fk)
+					lastEncodeMs.Store(int32(time.Since(encStart).Milliseconds()))
+
+					if hErr != nil {
+						if errors.Is(hErr, video.ErrH264Unavailable) {
+							h264Disabled.Store(true)
+							streamMode.Store("tiles")
+							tileEnc.Reset()
 						}
-						frame = protocol.EncodeTilesFrame(fw, fh, pt)
+					} else if len(pkts) > 0 {
+						codecLabel := "H.264"
+						if h264Enc.Hardware() {
+							codecLabel = "H.264 硬编"
+						}
+						transportLabel := "WS"
+						if useWebRTC {
+							transportLabel = "WebRTC"
+						}
+						if lastInfoMode != transportLabel || time.Since(lastInfoAt) >= 3*time.Second {
+							lastInfoMode = transportLabel
+							lastInfoAt = time.Now()
+							sendStreamInfo(codecLabel, transportLabel)
+						}
+
+						if useWebRTC {
+							for _, pkt := range pkts {
+								_ = activeRTC.WriteSample(pkt.Data, interval)
+							}
+						} else {
+							for _, pkt := range pkts {
+								frame := protocol.EncodeH264Frame(pkt.Keyframe, fw, fh, pkt.Data)
+								inFlight.Add(1)
+								writeMu.Lock()
+								_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+								writeErr := conn.WriteMessage(websocket.BinaryMessage, frame)
+								writeMu.Unlock()
+								if writeErr != nil {
+									cancel()
+									_ = conn.Close()
+									return
+								}
+							}
+						}
 					}
-					inFlight.Add(1)
-					writeMu.Lock()
-					_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-					writeErr := conn.WriteMessage(websocket.BinaryMessage, frame)
-					writeMu.Unlock()
-					if writeErr != nil {
-						cancel()
-						_ = conn.Close()
-						return
+				} else {
+					changed, isFull, fw, fh, fullJPG, tiles, encErr := tileEnc.Encode(img, curScale, curQuality, needFull)
+					lastEncodeMs.Store(int32(time.Since(encStart).Milliseconds()))
+					if encErr == nil && changed {
+						if lastInfoMode != "Tiles" || time.Since(lastInfoAt) >= 4*time.Second {
+							lastInfoMode = "Tiles"
+							lastInfoAt = time.Now()
+							sendStreamInfo("增量图块", "WS")
+						}
+						var frame []byte
+						if isFull {
+							frame = protocol.EncodeJPEGFrame(fw, fh, fullJPG)
+						} else {
+							pt := make([]protocol.TileFrame, len(tiles))
+							for i, t := range tiles {
+								pt[i] = protocol.TileFrame{X: t.X, Y: t.Y, W: t.W, H: t.H, JPEG: t.JPEG}
+							}
+							frame = protocol.EncodeTilesFrame(fw, fh, pt)
+						}
+						inFlight.Add(1)
+						writeMu.Lock()
+						_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+						writeErr := conn.WriteMessage(websocket.BinaryMessage, frame)
+						writeMu.Unlock()
+						if writeErr != nil {
+							cancel()
+							_ = conn.Close()
+							return
+						}
 					}
 				}
 			} else if capErr != nil && !errors.Is(capErr, capture.ErrNoChange) {
-				// Transient capture error: brief pause before retry
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(40 * time.Millisecond):
+				case <-time.After(30 * time.Millisecond):
 					continue
 				}
 			}
 
-			interval := time.Second / time.Duration(curFPS)
 			if elapsed := time.Since(start); elapsed < interval {
 				select {
 				case <-ctx.Done():
@@ -488,7 +589,7 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Control, clipboard, and file transfer loop
+	// Control, signaling, telemetry, clipboard, and file transfer loop
 	for {
 		var msg protocol.Message
 		if err := conn.ReadJSON(&msg); err != nil {
@@ -503,6 +604,69 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 				inFlight.Store(0)
 			}
 			lastAckAt.Store(time.Now().UnixMilli())
+		case "net_stats":
+			if abr.ReportMetrics(msg.RTTMs, msg.LossPct, int(lastEncodeMs.Load()), int(inFlight.Load())) {
+				_, _, _, newBps, _ := abr.Current()
+				h264Enc.SetBitrate(newBps)
+			}
+		case "stream_mode":
+			switch msg.Mode {
+			case "h264_ws":
+				if hasH264 && !h264Disabled.Load() {
+					streamMode.Store("h264_ws")
+					forceKeyframe.Store(true)
+				}
+			case "tiles":
+				streamMode.Store("tiles")
+				forceFrame.Store(true)
+			}
+		case "webrtc_offer":
+			if hasH264 && !h264Disabled.Load() && msg.SDP != "" {
+				sess, err := rtc.NewSession(
+					func(cand webrtc.ICECandidateInit) {
+						raw, mErr := json.Marshal(cand)
+						if mErr == nil {
+							writeJSONMsg(protocol.Message{Type: "webrtc_ice", Candidate: raw})
+						}
+					},
+					func(connected bool) {
+						if connected {
+							streamMode.Store("webrtc")
+							forceKeyframe.Store(true)
+						} else {
+							streamMode.Store("tiles")
+							forceFrame.Store(true)
+						}
+					},
+					func() {
+						forceKeyframe.Store(true)
+					},
+				)
+				if err == nil {
+					if ansSDP, aErr := sess.AcceptOffer(msg.SDP); aErr == nil {
+						rtcMu.Lock()
+						if rtcSess != nil {
+							rtcSess.Close()
+						}
+						rtcSess = sess
+						rtcMu.Unlock()
+						writeJSONMsg(protocol.Message{Type: "webrtc_answer", SDP: ansSDP})
+					} else {
+						sess.Close()
+					}
+				}
+			}
+		case "webrtc_ice":
+			if len(msg.Candidate) > 0 {
+				var cand webrtc.ICECandidateInit
+				if err := json.Unmarshal(msg.Candidate, &cand); err == nil {
+					rtcMu.Lock()
+					if rtcSess != nil {
+						_ = rtcSess.AddICECandidate(cand)
+					}
+					rtcMu.Unlock()
+				}
+			}
 		case "mouse_move":
 			_ = s.inputCtrl.MoveMouse(msg.X, msg.Y)
 		case "mouse_down":
@@ -550,6 +714,7 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 				writeJSONMsg(protocol.Message{
 					Type:       "file_ack",
 					TransferID: msg.TransferID,
+					FileName:   msg.FileName,
 					OK:         false,
 					Error:      err.Error(),
 				})
@@ -581,6 +746,7 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 						ba.SetCaptureBounds(m.X, m.Y, m.Width, m.Height)
 					}
 					forceFrame.Store(true)
+					forceKeyframe.Store(true)
 					idx := m.Index
 					writeJSONMsg(protocol.Message{
 						Type:         "monitor_changed",
@@ -591,17 +757,14 @@ func (s *Server) handleRemoteWS(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		case "settings":
-			settingsMu.Lock()
-			if msg.FPS >= 5 && msg.FPS <= 30 {
-				fps = msg.FPS
+			if msg.Auto != nil && *msg.Auto {
+				abr.SetAuto(true)
+			} else {
+				abr.SetManual(msg.FPS, msg.Quality, msg.Scale, msg.BitrateKbps*1000)
+				_, _, _, newBps, _ := abr.Current()
+				h264Enc.SetBitrate(newBps)
 			}
-			if msg.Quality >= 20 && msg.Quality <= 95 {
-				quality = msg.Quality
-			}
-			if msg.Scale >= 0.3 && msg.Scale <= 1.0 {
-				scale = msg.Scale
-			}
-			settingsMu.Unlock()
+			forceKeyframe.Store(true)
 		}
 	}
 }

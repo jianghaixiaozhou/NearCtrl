@@ -100,12 +100,19 @@ func TestRemoteWebSocketHandshakeAndFrameStreaming(t *testing.T) {
 	defer conn.Close()
 
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	msgType, raw, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatalf("read frame failed: %v", err)
+	var raw []byte
+	for i := 0; i < 8; i++ {
+		msgType, payload, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read frame failed: %v", err)
+		}
+		if msgType == websocket.BinaryMessage {
+			raw = payload
+			break
+		}
 	}
-	if msgType != websocket.BinaryMessage {
-		t.Fatalf("expected binary frame, got type %d", msgType)
+	if len(raw) == 0 {
+		t.Fatalf("expected binary frame, got none")
 	}
 	w, h, jpg, err := protocol.DecodeJPEGFrame(raw)
 	if err != nil || w <= 0 || h <= 0 || len(jpg) < 100 {

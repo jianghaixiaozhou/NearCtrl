@@ -26,9 +26,17 @@ data class DecodedTilesFrame(
     val tiles: List<DecodedTile>
 )
 
+data class DecodedH264Frame(
+    val keyframe: Boolean,
+    val width: Int,
+    val height: Int,
+    val annexB: ByteArray
+)
+
 object AuthCrypto {
     const val FRAME_TYPE_JPEG: Byte = 0x01
     const val FRAME_TYPE_TILES: Byte = 0x02
+    const val FRAME_TYPE_H264: Byte = 0x03
     const val FRAME_HEADER_SIZE: Int = 5
 
     fun normalizeDeviceId(raw: String): String =
@@ -96,6 +104,18 @@ object AuthCrypto {
             off += len
         }
         return DecodedTilesFrame(fullW, fullH, list)
+    }
+
+    fun decodeH264Frame(raw: ByteArray): DecodedH264Frame? {
+        if (raw.size < 7 || raw[0] != FRAME_TYPE_H264) {
+            return null
+        }
+        val keyframe = (raw[1].toInt() and 1) != 0
+        val hdr = ByteBuffer.wrap(raw, 2, 4).order(ByteOrder.BIG_ENDIAN)
+        val w = hdr.short.toInt() and 0xFFFF
+        val h = hdr.short.toInt() and 0xFFFF
+        if (w <= 0 || h <= 0) return null
+        return DecodedH264Frame(keyframe, w, h, raw.copyOfRange(6, raw.size))
     }
 
     private fun ByteArray.toHexString(): String {

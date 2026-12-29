@@ -1,6 +1,12 @@
 package com.nearctrl.mobile.ui
 
 import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
+import android.view.Surface
+import android.view.TextureView
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -88,6 +94,7 @@ fun RemoteScreen(
     onPickFileToSend: () -> Unit,
     onQualityChange: (QualityPreset) -> Unit,
     onSelectMonitor: (Int) -> Unit,
+    onAttachSurface: (Surface?) -> Unit,
     onToggleOrientation: () -> Unit,
     onDisconnect: () -> Unit
 ) {
@@ -104,13 +111,14 @@ fun RemoteScreen(
     var showKeyboardBar by remember { mutableStateOf(false) }
     var showToolsBar by remember { mutableStateOf(false) }
     var textInput by remember { mutableStateOf("") }
-    var qualityIndex by remember { mutableStateOf(1) }
+    var qualityIndex by remember { mutableStateOf(0) }
     var modeHint by remember { mutableStateOf<String?>("虚拟鼠标：滑动移光标 · 轻点左键 · 长按右键 · 双指缩放/滚轮") }
     var tapPulse by remember { mutableStateOf<TapPulse?>(null) }
 
     val presets = QualityPreset.entries
 
     // Keep latest states accessible inside long-lived pointerInput without restarting gesture on every frame
+    val currentConnected by rememberUpdatedState(connected)
     val currentFrame by rememberUpdatedState(frame)
     val currentViewport by rememberUpdatedState(viewportSize)
     val currentMode by rememberUpdatedState(controlMode)
@@ -156,8 +164,8 @@ fun RemoteScreen(
         val vw = currentViewport.width.toFloat()
         val vh = currentViewport.height.toFloat()
         if (vw <= 0f || vh <= 0f) return null
-        val fw = currentFrame?.width?.toFloat() ?: vw
-        val fh = currentFrame?.height?.toFloat() ?: vh
+        val fw = (if (currentConnected.h264Enabled && currentConnected.videoWidth > 0) currentConnected.videoWidth else currentFrame?.width)?.toFloat() ?: vw
+        val fh = (if (currentConnected.h264Enabled && currentConnected.videoHeight > 0) currentConnected.videoHeight else currentFrame?.height)?.toFloat() ?: vh
         if (fw <= 0f || fh <= 0f) return null
 
         // Invert graphicsLayer(scaleX = zoom, scaleY = zoom, translationX = pan.x, translationY = pan.y) around center
@@ -181,8 +189,8 @@ fun RemoteScreen(
         val vw = viewportSize.width.toFloat()
         val vh = viewportSize.height.toFloat()
         if (vw <= 0f || vh <= 0f) return null
-        val fw = frame?.width?.toFloat() ?: vw
-        val fh = frame?.height?.toFloat() ?: vh
+        val fw = (if (connected.h264Enabled && connected.videoWidth > 0) connected.videoWidth else frame?.width)?.toFloat() ?: vw
+        val fh = (if (connected.h264Enabled && connected.videoHeight > 0) connected.videoHeight else frame?.height)?.toFloat() ?: vh
         if (fw <= 0f || fh <= 0f) return null
 
         val m = fitMetrics(vw, vh, fw, fh)
@@ -223,7 +231,7 @@ fun RemoteScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "${connected.deviceName} · ${connected.latencyMs?.let { "${it}ms" } ?: "--"}",
+                text = listOfNotNull(connected.deviceName, connected.latencyMs?.let { "${it}ms" }, connected.streamBadge.takeIf { it.isNotBlank() }).joinToString(" · "),
                 color = Color.White,
                 fontSize = 13.sp,
                 maxLines = 1
@@ -409,8 +417,8 @@ fun RemoteScreen(
                             if (moved && delta != Offset.Zero) {
                                 val vw = currentViewport.width.toFloat()
                                 val vh = currentViewport.height.toFloat()
-                                val fw = currentFrame?.width?.toFloat() ?: vw
-                                val fh = currentFrame?.height?.toFloat() ?: vh
+                                val fw = (if (currentConnected.h264Enabled && currentConnected.videoWidth > 0) currentConnected.videoWidth else currentFrame?.width)?.toFloat() ?: vw
+                                val fh = (if (currentConnected.h264Enabled && currentConnected.videoHeight > 0) currentConnected.videoHeight else currentFrame?.height)?.toFloat() ?: vh
 
                                 if (currentMode == ControlMode.MOUSE) {
                                     // Trackpad-style relative cursor movement
@@ -489,20 +497,61 @@ fun RemoteScreen(
                 },
             contentAlignment = Alignment.Center
         ) {
-            if (frame != null) {
-                Image(
-                    bitmap = frame.asImageBitmap(),
-                    contentDescription = "Remote Screen",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer(
-                            scaleX = zoom,
-                            scaleY = zoom,
-                            translationX = panOffset.x,
-                            translationY = panOffset.y
-                        )
-                )
+            val hasVideo = connected.h264Enabled && connected.videoWidth > 0 && connected.videoHeight > 0
+            if (hasVideo || frame != null) {
+                if (hasVideo) {
+                    val density = LocalDensity.current
+                    val vw = viewportSize.width.toFloat().coerceAtLeast(1f)
+                    val vh = viewportSize.height.toFloat().coerceAtLeast(1f)
+                    val m = fitMetrics(vw, vh, connected.videoWidth.toFloat(), connected.videoHeight.toFloat())
+                    val fitWdp = with(density) { m[0].toDp() }
+                    val fitHdp = with(density) { m[1].toDp() }
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                isOpaque = true
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    private var surface: Surface? = null
+                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                        surface?.release()
+                                        surface = Surface(st)
+                                        onAttachSurface(surface)
+                                    }
+                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                        onAttachSurface(null)
+                                        surface?.release()
+                                        surface = null
+                                        return true
+                                    }
+                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .size(fitWdp, fitHdp)
+                            .graphicsLayer(
+                                scaleX = zoom,
+                                scaleY = zoom,
+                                translationX = panOffset.x,
+                                translationY = panOffset.y
+                            )
+                    )
+                } else if (frame != null) {
+                    Image(
+                        bitmap = frame.asImageBitmap(),
+                        contentDescription = "Remote Screen",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = zoom,
+                                scaleY = zoom,
+                                translationX = panOffset.x,
+                                translationY = panOffset.y
+                            )
+                    )
+                }
 
                 // Virtual mouse cursor + tap feedback overlay
                 Canvas(modifier = Modifier.fillMaxSize()) {

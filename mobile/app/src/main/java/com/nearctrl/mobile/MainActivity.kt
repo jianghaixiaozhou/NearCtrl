@@ -138,6 +138,7 @@ class MainActivity : ComponentActivity() {
                             onPickFileToSend = { filePicker.launch("*/*") },
                             onQualityChange = remoteClient::sendQuality,
                             onSelectMonitor = remoteClient::sendSelectMonitor,
+                            onAttachSurface = remoteClient::attachVideoSurface,
                             onToggleOrientation = {
                                 val nextLandscape = !isLandscape
                                 isLandscape = nextLandscape

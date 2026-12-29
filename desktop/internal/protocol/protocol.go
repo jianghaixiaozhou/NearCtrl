@@ -2,12 +2,14 @@ package protocol
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 )
 
 const (
 	FrameTypeJPEG  byte = 0x01
 	FrameTypeTiles byte = 0x02
+	FrameTypeH264  byte = 0x03
 	FrameHeader    int  = 5
 )
 
@@ -58,8 +60,18 @@ type Message struct {
 	Data       string   `json:"data,omitempty"`
 	SavedPath    string        `json:"saved_path,omitempty"`
 	OK           bool          `json:"ok,omitempty"`
-	MonitorIndex *int          `json:"monitor_index,omitempty"`
-	Monitors     []MonitorDesc `json:"monitors,omitempty"`
+	MonitorIndex *int            `json:"monitor_index,omitempty"`
+	Monitors     []MonitorDesc   `json:"monitors,omitempty"`
+	H264         bool            `json:"h264,omitempty"`
+	WebRTC       bool            `json:"webrtc,omitempty"`
+	SDP          string          `json:"sdp,omitempty"`
+	Candidate    json.RawMessage `json:"candidate,omitempty"`
+	Auto         *bool           `json:"auto,omitempty"`
+	BitrateKbps  int             `json:"bitrate_kbps,omitempty"`
+	RTTMs        int             `json:"rtt_ms,omitempty"`
+	LossPct      float64         `json:"loss_pct,omitempty"`
+	Codec        string          `json:"codec,omitempty"`
+	Transport    string          `json:"transport,omitempty"`
 }
 
 // MonitorDesc mirrors capture.MonitorInfo for JSON wire messages.
@@ -143,4 +155,28 @@ func DecodeTilesFrame(raw []byte) (fullW, fullH int, tiles []TileFrame, err erro
 		off += n
 	}
 	return fullW, fullH, tiles, nil
+}
+
+// EncodeH264Frame packs [0x03][flags(bit0=keyframe)][uint16 w][uint16 h][Annex-B bytes].
+func EncodeH264Frame(keyframe bool, width, height int, annexB []byte) []byte {
+	buf := make([]byte, 6+len(annexB))
+	buf[0] = FrameTypeH264
+	if keyframe {
+		buf[1] = 1
+	}
+	binary.BigEndian.PutUint16(buf[2:4], uint16(width))
+	binary.BigEndian.PutUint16(buf[4:6], uint16(height))
+	copy(buf[6:], annexB)
+	return buf
+}
+
+// DecodeH264Frame unpacks a FrameTypeH264 packet.
+func DecodeH264Frame(raw []byte) (keyframe bool, width, height int, annexB []byte, err error) {
+	if len(raw) < 7 || raw[0] != FrameTypeH264 {
+		return false, 0, 0, nil, ErrInvalidFrame
+	}
+	keyframe = (raw[1] & 1) != 0
+	width = int(binary.BigEndian.Uint16(raw[2:4]))
+	height = int(binary.BigEndian.Uint16(raw[4:6]))
+	return keyframe, width, height, raw[6:], nil
 }

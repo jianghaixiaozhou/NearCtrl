@@ -7,6 +7,8 @@ import android.graphics.Canvas
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import android.view.Surface
+import com.nearctrl.mobile.video.H264SurfaceDecoder
 import android.util.Base64
 import com.nearctrl.mobile.protocol.AuthCrypto
 import com.nearctrl.mobile.protocol.ConnectionState
@@ -52,6 +54,7 @@ class RemoteClient(private val scope: CoroutineScope) {
 
     private var webSocket: WebSocket? = null
     private var backingBitmap: Bitmap? = null
+    private val h264Decoder = H264SurfaceDecoder()
     private var pingJob: Job? = null
 
     fun connect(hostAddress: String, rawDeviceId: String, code: String) {
@@ -97,6 +100,15 @@ class RemoteClient(private val scope: CoroutineScope) {
                         _frame.value = base.copy(Bitmap.Config.ARGB_8888, false)
                         ws.send("{\"type\":\"frame_ack\"}")
                     }
+                    AuthCrypto.FRAME_TYPE_H264 -> {
+                        val pkt = AuthCrypto.decodeH264Frame(raw) ?: return
+                        val cur = _state.value
+                        if (cur is ConnectionState.Connected && (cur.videoWidth != pkt.width || cur.videoHeight != pkt.height)) {
+                            _state.value = cur.copy(videoWidth = pkt.width, videoHeight = pkt.height)
+                        }
+                        h264Decoder.decode(pkt.width, pkt.height, pkt.keyframe, pkt.annexB)
+                        ws.send("{\"type\":\"frame_ack\"}")
+                    }
                 }
             }
 
@@ -114,7 +126,12 @@ class RemoteClient(private val scope: CoroutineScope) {
         })
     }
 
+    fun attachVideoSurface(surface: Surface?) {
+        h264Decoder.setSurface(surface)
+    }
+
     fun disconnect() {
+        h264Decoder.release()
         stopPing()
         webSocket?.close(1000, "user_disconnect")
         webSocket = null
@@ -271,9 +288,13 @@ class RemoteClient(private val scope: CoroutineScope) {
     fun sendQuality(preset: QualityPreset) {
         sendJson(JSONObject().apply {
             put("type", "settings")
-            put("fps", preset.fps)
-            put("quality", preset.quality)
-            put("scale", preset.scale)
+            put("auto", preset.auto)
+            if (!preset.auto) {
+                put("fps", preset.fps)
+                put("quality", preset.quality)
+                put("scale", preset.scale)
+                put("bitrate_kbps", preset.bitrateKbps)
+            }
         })
     }
 
@@ -322,14 +343,24 @@ class RemoteClient(private val scope: CoroutineScope) {
                             )
                         }
                     }
+                    val hasH264 = msg.optBoolean("h264", false)
                     _state.value = ConnectionState.Connected(
                         deviceId = msg.optString("device_id", targetId),
                         deviceName = msg.optString("device_name", AuthCrypto.formatDeviceId(targetId)),
                         hostAddress = hostAddr,
                         authMode = msg.optString("mode", "temporary"),
                         monitors = monList,
-                        activeMonitorIndex = msg.optInt("monitor_index", 0)
+                        activeMonitorIndex = msg.optInt("monitor_index", 0),
+                        h264Enabled = hasH264,
+                        videoWidth = msg.optInt("width", 0),
+                        videoHeight = msg.optInt("height", 0)
                     )
+                    if (hasH264) {
+                        ws.send(JSONObject().apply {
+                            put("type", "stream_mode")
+                            put("mode", "h264_ws")
+                        }.toString())
+                    }
                     startPing()
                 }
                 "monitor_changed" -> {
@@ -346,10 +377,26 @@ class RemoteClient(private val scope: CoroutineScope) {
                 "pong" -> {
                     val ts = msg.optLong("ts", 0L)
                     if (ts > 0L) {
+                        val rtt = (System.currentTimeMillis() - ts).coerceAtLeast(1L)
                         val cur = _state.value
                         if (cur is ConnectionState.Connected) {
-                            _state.value = cur.copy(latencyMs = (System.currentTimeMillis() - ts).coerceAtLeast(0L))
+                            _state.value = cur.copy(latencyMs = rtt)
                         }
+                        sendJson(JSONObject().apply {
+                            put("type", "net_stats")
+                            put("rtt_ms", rtt.toInt())
+                            put("loss_pct", 0.0)
+                        })
+                    }
+                }
+                "stream_info" -> {
+                    val cur = _state.value
+                    if (cur is ConnectionState.Connected) {
+                        val codec = msg.optString("codec", "")
+                        val fps = msg.optInt("fps", 0)
+                        val kbps = msg.optInt("bitrate_kbps", 0)
+                        val mbps = if (kbps > 0) String.format("%.1fM", kbps / 1000.0) else ""
+                        _state.value = cur.copy(streamBadge = "$codec ${fps}fps $mbps".trim())
                     }
                 }
                 "clipboard_ack" -> {

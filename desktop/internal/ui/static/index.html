@@ -411,10 +411,11 @@
       box-shadow: inset 0 0 0 3px var(--primary);
     }
 
-    #remoteCanvas {
+    #remoteCanvas, #remoteVideo {
       display: block;
       cursor: none;
       user-select: none;
+      background: #000;
     }
   </style>
 </head>
@@ -424,7 +425,7 @@
       <div class="brand">
         <span class="status-dot"></span>
         <span>NearCtrl</span>
-        <span id="versionText" style="font-size:13px;font-weight:400;color:var(--muted);">v1.4.0</span>
+        <span id="versionText" style="font-size:13px;font-weight:400;color:var(--muted);">v2.0.0</span>
       </div>
       <div class="header-right">
         <div class="host-meta" id="hostMeta">托盘常驻就绪</div>
@@ -526,18 +527,22 @@
     <div class="viewer-bar">
       <div id="viewerTitle">远程连接中…</div>
       <div class="viewer-controls">
+        <span id="streamBadge" style="color:#93c5fd;"></span>
         <span id="latencyText">-- ms</span>
         <select id="monitorSelect" style="display:none;"></select>
         <select id="qualitySelect">
-          <option value="low">流畅 (50%)</option>
-          <option value="med" selected>均衡 (70%)</option>
-          <option value="high">高清 (88%)</option>
+          <option value="auto" selected>自动动态适配</option>
+          <option value="low">流畅 (1.2M)</option>
+          <option value="med">均衡 (2.8M)</option>
+          <option value="high">高清 (4.8M)</option>
+          <option value="ultra">超清 60fps</option>
         </select>
         <button class="btn-danger" id="disconnectBtn">断开连接</button>
       </div>
     </div>
     <div class="viewer-notice" id="viewerNotice"></div>
     <div class="viewer-stage" id="viewerStage" tabindex="0">
+      <video id="remoteVideo" autoplay playsinline muted style="display:none;"></video>
       <canvas id="remoteCanvas"></canvas>
     </div>
   </div>
@@ -553,6 +558,12 @@
       noticeTimer: null,
       frameSeq: 0,
       renderedSeq: 0,
+      pc: null,
+      statsTimer: null,
+      lastRttMs: 25,
+      prevPacketsLost: 0,
+      prevPacketsRecv: 0,
+      useVideo: false,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -940,16 +951,32 @@
             }
             $('viewerStage').focus();
             saveRecent(targetId, remoteName, addr);
+            if (msg.webrtc && msg.h264 && typeof RTCPeerConnection !== 'undefined') {
+              startWebRTC(ws);
+            }
             state.pingTimer = setInterval(() => {
               if (ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
               }
-            }, 3000);
+            }, 2000);
           } else if (msg.type === 'auth_error') {
             setMsg(`认证失败：${msg.error || '验证码错误'}`);
             closeRemote();
           } else if (msg.type === 'pong' && msg.ts) {
-            $('latencyText').textContent = `${Date.now() - msg.ts} ms`;
+            const rtt = Math.max(1, Date.now() - msg.ts);
+            state.lastRttMs = rtt;
+            $('latencyText').textContent = `${rtt} ms`;
+            if (!state.useVideo && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'net_stats', rtt_ms: rtt, loss_pct: 0 }));
+            }
+          } else if (msg.type === 'stream_info') {
+            const mbps = msg.bitrate_kbps ? `${(msg.bitrate_kbps / 1000).toFixed(1)}M` : '';
+            const modeTag = msg.auto ? '动态' : '固定';
+            $('streamBadge').textContent = `${msg.codec || ''} · ${msg.transport || ''} · ${msg.fps || ''}fps ${mbps} (${modeTag})`.trim();
+          } else if (msg.type === 'webrtc_answer' && state.pc && msg.sdp) {
+            state.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).catch(() => {});
+          } else if (msg.type === 'webrtc_ice' && state.pc && msg.candidate) {
+            state.pc.addIceCandidate(msg.candidate).catch(() => {});
           } else if (msg.type === 'clipboard_ack') {
             if (!msg.ok && msg.error) {
               showViewerNotice(`剪贴板同步失败：${msg.error}`);
@@ -1064,7 +1091,95 @@
       };
     }
 
+    async function startWebRTC(ws) {
+      stopWebRTC();
+      try {
+        const pc = new RTCPeerConnection({ iceServers: [] });
+        state.pc = pc;
+        state.prevPacketsLost = 0;
+        state.prevPacketsRecv = 0;
+
+        pc.addTransceiver('video', { direction: 'recvonly' });
+        pc.onicecandidate = (e) => {
+          if (e.candidate && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'webrtc_ice', candidate: e.candidate.toJSON() }));
+          }
+        };
+        pc.ontrack = (e) => {
+          const video = $('remoteVideo');
+          video.srcObject = e.streams[0] || new MediaStream([e.track]);
+          video.play().catch(() => {});
+          state.useVideo = true;
+          $('remoteCanvas').style.display = 'none';
+          video.style.display = 'block';
+          fitRemoteCanvas();
+        };
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
+            state.useVideo = false;
+            $('remoteVideo').style.display = 'none';
+            $('remoteCanvas').style.display = 'block';
+            fitRemoteCanvas();
+          }
+        };
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'webrtc_offer', sdp: offer.sdp }));
+        }
+
+        state.statsTimer = setInterval(async () => {
+          if (!state.pc || ws.readyState !== WebSocket.OPEN) return;
+          try {
+            const stats = await state.pc.getStats();
+            let lossPct = 0;
+            let rttMs = state.lastRttMs;
+            stats.forEach(r => {
+              if (r.type === 'inbound-rtp' && r.kind === 'video') {
+                const lost = r.packetsLost || 0;
+                const recv = r.packetsReceived || 0;
+                const dLost = Math.max(0, lost - state.prevPacketsLost);
+                const dRecv = Math.max(0, recv - state.prevPacketsRecv);
+                state.prevPacketsLost = lost;
+                state.prevPacketsRecv = recv;
+                if (dLost + dRecv > 0) {
+                  lossPct = (dLost * 100) / (dLost + dRecv);
+                }
+              } else if (r.type === 'candidate-pair' && r.state === 'succeeded' && typeof r.currentRoundTripTime === 'number') {
+                rttMs = Math.round(r.currentRoundTripTime * 1000);
+                $('latencyText').textContent = `${rttMs} ms`;
+              }
+            });
+            ws.send(JSON.stringify({ type: 'net_stats', rtt_ms: rttMs, loss_pct: Number(lossPct.toFixed(2)) }));
+          } catch {}
+        }, 1200);
+      } catch {
+        stopWebRTC();
+      }
+    }
+
+    function stopWebRTC() {
+      if (state.statsTimer) {
+        clearInterval(state.statsTimer);
+        state.statsTimer = null;
+      }
+      if (state.pc) {
+        try { state.pc.close(); } catch {}
+        state.pc = null;
+      }
+      state.useVideo = false;
+      const video = $('remoteVideo');
+      if (video) {
+        video.srcObject = null;
+        video.style.display = 'none';
+      }
+      const canvas = $('remoteCanvas');
+      if (canvas) canvas.style.display = 'block';
+    }
+
     function closeRemote() {
+      stopWebRTC();
       if (state.pingTimer) {
         clearInterval(state.pingTimer);
         state.pingTimer = null;
@@ -1076,6 +1191,7 @@
           w.close();
         }
       }
+      $('streamBadge').textContent = '';
       $('viewer').classList.remove('active');
     }
 
@@ -1114,14 +1230,20 @@
 
     function fitRemoteCanvas() {
       const stage = $('viewerStage');
-      const canvas = $('remoteCanvas');
       const sw = stage.clientWidth;
       const sh = stage.clientHeight;
-      if (!sw || !sh || !canvas.width || !canvas.height) return;
-      const scale = Math.min(sw / canvas.width, sh / canvas.height);
-      canvas.style.width = `${Math.floor(canvas.width * scale)}px`;
-      canvas.style.height = `${Math.floor(canvas.height * scale)}px`;
+      if (!sw || !sh) return;
+      const el = state.useVideo ? $('remoteVideo') : $('remoteCanvas');
+      const mw = state.useVideo ? el.videoWidth : el.width;
+      const mh = state.useVideo ? el.videoHeight : el.height;
+      if (!mw || !mh) return;
+      const scale = Math.min(sw / mw, sh / mh);
+      el.style.width = `${Math.floor(mw * scale)}px`;
+      el.style.height = `${Math.floor(mh * scale)}px`;
     }
+
+    $('remoteVideo').addEventListener('loadedmetadata', fitRemoteCanvas);
+    $('remoteVideo').addEventListener('resize', fitRemoteCanvas);
 
     window.addEventListener('resize', fitRemoteCanvas);
     if (typeof ResizeObserver !== 'undefined') {
@@ -1153,16 +1275,26 @@
 
     $('qualitySelect').addEventListener('change', (e) => {
       if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+      const v = e.target.value;
+      if (v === 'auto') {
+        state.ws.send(JSON.stringify({ type: 'settings', auto: true }));
+        return;
+      }
       const map = {
-        low:  { fps: 15, quality: 50, scale: 0.6 },
-        med:  { fps: 20, quality: 70, scale: 0.8 },
-        high: { fps: 25, quality: 88, scale: 1.0 },
+        low:   { auto: false, fps: 24, quality: 55, scale: 0.7, bitrate_kbps: 1200 },
+        med:   { auto: false, fps: 30, quality: 72, scale: 0.85, bitrate_kbps: 2800 },
+        high:  { auto: false, fps: 30, quality: 84, scale: 1.0, bitrate_kbps: 4800 },
+        ultra: { auto: false, fps: 60, quality: 90, scale: 1.0, bitrate_kbps: 8000 },
       };
-      state.ws.send(JSON.stringify({ type: 'settings', ...map[e.target.value] }));
+      state.ws.send(JSON.stringify({ type: 'settings', ...map[v] }));
     });
 
+    function activeSurface() {
+      return state.useVideo ? $('remoteVideo') : $('remoteCanvas');
+    }
+
     function normCoords(ev) {
-      const rect = $('remoteCanvas').getBoundingClientRect();
+      const rect = activeSurface().getBoundingClientRect();
       return {
         x: Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width)),
         y: Math.min(1, Math.max(0, (ev.clientY - rect.top) / rect.height)),
@@ -1173,32 +1305,35 @@
       return b === 2 ? 'right' : (b === 1 ? 'middle' : 'left');
     }
 
-    const canvas = $('remoteCanvas');
-    canvas.addEventListener('contextmenu', e => e.preventDefault());
     let lastMouseMoveAt = 0;
-    canvas.addEventListener('mousemove', e => {
-      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-      const now = performance.now();
-      if (now - lastMouseMoveAt < 16) return;
-      lastMouseMoveAt = now;
-      const { x, y } = normCoords(e);
-      state.ws.send(JSON.stringify({ type: 'mouse_move', x, y }));
-    });
-    canvas.addEventListener('mousedown', e => {
-      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-      const { x, y } = normCoords(e);
-      state.ws.send(JSON.stringify({ type: 'mouse_down', button: mouseBtnName(e.button), x, y }));
-    });
-    canvas.addEventListener('mouseup', e => {
-      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-      const { x, y } = normCoords(e);
-      state.ws.send(JSON.stringify({ type: 'mouse_up', button: mouseBtnName(e.button), x, y }));
-    });
-    canvas.addEventListener('wheel', e => {
-      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-      e.preventDefault();
-      state.ws.send(JSON.stringify({ type: 'mouse_wheel', dx: Math.round(e.deltaX), dy: Math.round(-e.deltaY) }));
-    }, { passive: false });
+    function bindPointerSurface(el) {
+      el.addEventListener('contextmenu', e => e.preventDefault());
+      el.addEventListener('mousemove', e => {
+        if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+        const now = performance.now();
+        if (now - lastMouseMoveAt < 16) return;
+        lastMouseMoveAt = now;
+        const { x, y } = normCoords(e);
+        state.ws.send(JSON.stringify({ type: 'mouse_move', x, y }));
+      });
+      el.addEventListener('mousedown', e => {
+        if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+        const { x, y } = normCoords(e);
+        state.ws.send(JSON.stringify({ type: 'mouse_down', button: mouseBtnName(e.button), x, y }));
+      });
+      el.addEventListener('mouseup', e => {
+        if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+        const { x, y } = normCoords(e);
+        state.ws.send(JSON.stringify({ type: 'mouse_up', button: mouseBtnName(e.button), x, y }));
+      });
+      el.addEventListener('wheel', e => {
+        if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+        e.preventDefault();
+        state.ws.send(JSON.stringify({ type: 'mouse_wheel', dx: Math.round(e.deltaX), dy: Math.round(-e.deltaY) }));
+      }, { passive: false });
+    }
+    bindPointerSurface($('remoteCanvas'));
+    bindPointerSurface($('remoteVideo'));
 
     $('viewerStage').addEventListener('keydown', async e => {
       if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
